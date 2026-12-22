@@ -4,6 +4,7 @@ import asyncio
 import gc
 import hashlib
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import streamlit as st
@@ -49,8 +50,13 @@ class AdminStates(StatesGroup):
 
 
 # Bir vaqtda bitta tahlil: Community Cloud RAM uchun ataylab.
+# asyncio.Lock FIFO: navbat tartibi queue_order bilan mos keladi.
 process_lock = asyncio.Lock()
-waiting_users = 0
+queue_order: list[int] = []            # navbatda turgan chat_id lar (birinchisi keyingi)
+queued_msgs: dict[int, types.Message] = {}
+JOB_TIMEOUT = 15 * 60                  # bitta audio uchun maksimal vaqt (sekund)
+# Whisper bitta thread'da ishlaydi: timeout bo'lsa ham ikkinchi model nusxasi parallel ishlamaydi.
+whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
 user_data: dict[int, dict[str, Any]] = {}
 
 
@@ -236,9 +242,28 @@ async def set_view_mode(call: types.CallbackQuery):
     await call.answer()
 
 
+def _queue_text(chat_id: int) -> str:
+    if chat_id in queue_order:
+        pos = queue_order.index(chat_id) + 1
+        busy = "Hozir boshqa audio qayta ishlanmoqda." if process_lock.locked() else "Navbat sizga yaqin."
+        return f"⏳ <b>Navbatda:</b> {pos}-o'rin\n{busy}"
+    return "🚀 AI ishga tushmoqda..."
+
+
+async def _refresh_queue() -> None:
+    """Navbatdagi har bir foydalanuvchi xabaridagi o'rinni yangilaydi."""
+    for chat_id in list(queue_order):
+        msg = queued_msgs.get(chat_id)
+        if msg is None:
+            continue
+        try:
+            await msg.edit_text(_queue_text(chat_id), parse_mode="HTML")
+        except Exception:
+            pass
+
+
 @dp.callback_query(F.data.startswith("f_"))
 async def run_analysis(call: types.CallbackQuery):
-    global waiting_users
     chat_id = call.message.chat.id
     fmt = call.data.replace("f_", "")
     data = user_data.get(chat_id)
@@ -247,15 +272,24 @@ async def run_analysis(call: types.CallbackQuery):
         return
     await call.answer()
     await call.message.delete()
-    waiting_users += 1
-    wait_msg = await call.message.answer(f"⏳ <b>Navbat:</b> {waiting_users}\nAI ishga tushmoqda...", parse_mode="HTML")
+    queue_order.append(chat_id)
+    wait_msg = await call.message.answer(_queue_text(chat_id), parse_mode="HTML")
+    queued_msgs[chat_id] = wait_msg
 
     ext = "html" if fmt == "html" else "txt"
     a_path = f"/tmp/stt_{chat_id}_{data['mid']}.bin"
     r_path = f"/tmp/stt_{chat_id}_{data['mid']}.{ext}"
     try:
         async with process_lock:
-            await _process_audio(chat_id, data, fmt, wait_msg, a_path, r_path)
+            # Navbatdan chiqdi: endi bu xabar progress xabariga aylanadi.
+            queue_order.remove(chat_id)
+            queued_msgs.pop(chat_id, None)
+            await _refresh_queue()
+            await asyncio.wait_for(
+                _process_audio(chat_id, data, fmt, wait_msg, a_path, r_path), timeout=JOB_TIMEOUT)
+    except asyncio.TimeoutError:
+        print(f"Job timeout: chat {chat_id}")
+        await call.message.answer("❌ Tahlil juda uzoq davom etdi va to'xtatildi. Kichikroq audio bilan urinib ko'ring.")
     except Exception as e:
         print(f"Processing error: {e}")
         try:
@@ -263,17 +297,21 @@ async def run_analysis(call: types.CallbackQuery):
         except Exception:
             pass
     finally:
+        if chat_id in queue_order:
+            queue_order.remove(chat_id)
+        queued_msgs.pop(chat_id, None)
         delete_temp_files(a_path, r_path)
         user_data.pop(chat_id, None)
-        waiting_users = max(0, waiting_users - 1)
         gc.collect()
+        await _refresh_queue()
 
 
 async def _transcribe(a_path: str) -> list[dict]:
     model = load_whisper()
     result = None
     try:
-        result = await asyncio.to_thread(model.transcribe, a_path, fp16=False)
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(whisper_executor, lambda: model.transcribe(a_path, fp16=False))
         return [
             {"start": float(s.get("start", 0)), "end": float(s.get("end", 0)), "text": str(s.get("text", ""))}
             for s in result.get("segments", [])

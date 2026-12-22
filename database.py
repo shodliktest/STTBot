@@ -20,6 +20,7 @@ import io
 import json
 import re
 import threading
+from collections import OrderedDict
 from typing import Any, Optional
 
 from aiogram import Bot
@@ -33,6 +34,7 @@ SHARD_PREFIXES = [f"{i:02x}" for i in range(256)]
 MANIFEST_NAME = "stt_manifest.json.gz"
 USERS_NAME = "stt_users.json.gz"
 SAVE_INTERVAL = 10
+SHARD_CACHE_MAX = 32  # xotirada bir vaqtda turadigan shardlar soni (RAM chegarasi)
 WARN_BYTES = 15 * 1024 * 1024  # Bot API 20 MB dan katta faylni yuklab bermaydi
 BACKUPS_KEEP = 7
 DAILY_KEEP = 400
@@ -54,7 +56,7 @@ _lock = threading.RLock()  # bot thread yozadi, Streamlit thread o'qiydi
 _manifest: dict = {}
 _manifest_ptr: dict = {}  # pin qilingan manifest: {"message_id", "file_id"}
 _users: dict[str, dict] = {}
-_shards: dict[str, dict] = {}  # prefix -> {"prefix", "records": {hash: rec}}
+_shards: OrderedDict[str, dict] = OrderedDict()  # prefix -> {"prefix", "records": {hash: rec}}, LRU
 _dirty_shards: set[str] = set()
 _dirty_users = False
 _dirty_manifest = False
@@ -226,13 +228,25 @@ async def load(bot: Bot, chat_id: int) -> None:
         raise
 
 
+def _evict_shards(keep: str) -> None:
+    """Keshdan eng kam ishlatilgan, o'zgarmagan shardlarni chiqaradi.
+    O'zgargan shard va hozir yuklangan (`keep`) shard hech qachon chiqarilmaydi."""
+    while len(_shards) > SHARD_CACHE_MAX:
+        victim = next((p for p in _shards if p != keep and p not in _dirty_shards), None)
+        if victim is None:
+            break
+        del _shards[victim]
+
+
 async def _shard(bot: Bot, prefix: str) -> dict:
     with _lock:
         if prefix in _shards:
+            _shards.move_to_end(prefix)
             return _shards[prefix]
     async with _shard_lock:
         with _lock:
             if prefix in _shards:
+                _shards.move_to_end(prefix)
                 return _shards[prefix]
             ptr = _manifest["files"].get(f"shard_{prefix}", {})
         if ptr.get("file_id"):
@@ -242,6 +256,7 @@ async def _shard(bot: Bot, prefix: str) -> dict:
         obj.setdefault("records", {})
         with _lock:
             _shards[prefix] = obj
+            _evict_shards(keep=prefix)
         return obj
 
 
@@ -267,6 +282,8 @@ async def flush(bot: Bot) -> None:
             with _lock:
                 snapshot = copy.deepcopy(_manifest)
             await _write_manifest(bot, snapshot)
+            with _lock:
+                _evict_shards(keep="")  # saqlangach, endi o'zgarmagan shardlarni chiqarish mumkin
         except Exception:
             with _lock:
                 _dirty_shards |= set(shards)

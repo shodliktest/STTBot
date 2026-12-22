@@ -4,12 +4,37 @@ import threading
 import pandas as pd
 import streamlit as st
 
+st.set_page_config(page_title="SHodlik AI STT Admin", page_icon="⚡", layout="wide")
+
+
+def check_secrets() -> list[str]:
+    """Secrets xatosini tushunarli ko'rsatadi (token qiymati chiqarilmaydi)."""
+    def value(key: str) -> str:
+        try:
+            return str(st.secrets.get(key, "")).strip()
+        except Exception:
+            return ""
+
+    problems = []
+    left, sep, right = value("BOT_TOKEN").partition(":")
+    if not (sep and left.isdigit() and right):
+        problems.append("BOT_TOKEN yo'q yoki formati noto'g'ri (123456789:AA... ko'rinishida bo'lishi kerak)")
+    for key in ("ADMIN_ID", "TELEGRAM_DB_CHANNEL_ID", "ARCHIVE_CHANNEL_ID"):
+        if not value(key).lstrip("-").isdigit():
+            problems.append(f"{key} yo'q yoki son emas")
+    return problems
+
+
+problems = check_secrets()
+if problems:
+    st.error("Streamlit Secrets to'liq emas (Manage app → Settings → Secrets):\n\n- " + "\n- ".join(problems))
+    st.stop()
+
 from bot_handlers import dp, bot
 import database
 from config import ADMIN_ID, TELEGRAM_DB_CHANNEL_ID
 from database import get_stats, get_user_count, get_users_page, get_daily_user_growth, increment_page_view
 
-st.set_page_config(page_title="SHodlik AI STT Admin", page_icon="⚡", layout="wide")
 
 st.markdown("""
 <style>
