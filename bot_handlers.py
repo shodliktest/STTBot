@@ -17,11 +17,12 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 import whisper
 from deep_translator import GoogleTranslator
 
-from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL
+import database
+from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, TELEGRAM_DB_CHANNEL_ID
 from database import (
     update_user, update_stats, get_users_page, get_user_count, get_stats,
     get_user_transcripts, get_transcript_by_id, get_audio_index,
-    save_audio_index, update_audio_status, increment_page_view,
+    save_audio_index, get_user_ids,
 )
 from telegram_storage import TelegramStorage
 from utils import get_uz_time, clean_text, delete_temp_files, format_time_stamp, split_html_text
@@ -162,6 +163,18 @@ async def feedback_done(m: types.Message, state: FSMContext):
         await m.answer("❌ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
 
 
+@dp.message(F.chat.id == ADMIN_ID, F.document.file_name.regexp(r"^stt_(db|import).*\.json(\.gz)?$"))
+async def import_database(m: types.Message):
+    """Admin yuborgan zaxira/import faylini bazaga qo'shadi."""
+    try:
+        incoming = database.decode(await storage.download_file_id(m.document.file_id))
+        users, audio = await asyncio.to_thread(database.merge, incoming)
+        await database.flush(bot, TELEGRAM_DB_CHANNEL_ID)
+        await m.answer(f"✅ Import tugadi.\nYangi userlar: {users}\nYangi audio yozuvlar: {audio}")
+    except Exception as e:
+        await m.answer(f"❌ Import xatosi: {e}")
+
+
 @dp.message(F.chat.id == ADMIN_ID, F.reply_to_message)
 async def admin_reply_to_user(m: types.Message):
     orig = m.reply_to_message.text or m.reply_to_message.caption or ""
@@ -188,7 +201,7 @@ async def handle_audio_file(m: types.Message):
     audio_name = m.audio.file_name if m.audio and m.audio.file_name else "Voice_Message"
     user_data[m.chat.id] = {
         "fid": file_id, "mid": m.message_id, "uname": u_tag,
-        "tr_lang": None, "view": None, "audio_name": audio_name,
+        "tr_lang": None, "view": None, "audio_name": audio_name, "is_voice": bool(m.voice),
     }
     await m.answer(AUDIO_RECEIVED_MSG, reply_markup=get_tr_kb(), parse_mode="HTML")
 
@@ -370,7 +383,7 @@ async def _process_audio(chat_id: int, data: dict, fmt: str, wait_msg: types.Mes
     }
 
     # If the script was not cached, save its JSON object to Telegram and put only
-    # references in Firestore. If it was cached, reuse the original script file.
+    # references in the database. If it was cached, reuse the original script file.
     script_file_id = index.get("script_file_id") if index else None
     script_message_id = index.get("script_message_id") if index else None
     if not script_file_id:
@@ -398,6 +411,10 @@ async def _process_audio(chat_id: int, data: dict, fmt: str, wait_msg: types.Mes
         },
     )
     await asyncio.to_thread(update_stats, "audio", fmt)
+    try:
+        await database.flush(bot, TELEGRAM_DB_CHANNEL_ID)
+    except Exception as e:
+        print(f"DB save error: {e}")  # autosave qayta urinadi
 
     await progress(97, "Natija yuborilmoqda...")
     if fmt == "txt":
@@ -456,7 +473,7 @@ async def list_menu_cb(call: types.CallbackQuery):
 async def generate_user_list(call: types.CallbackQuery):
     fmt = call.data.replace("list_", "")
     await call.message.delete()
-    users = await asyncio.to_thread(get_users_page, 50, None)
+    users = await asyncio.to_thread(get_users_page, 50)
     total = await asyncio.to_thread(get_user_count)
     if not users:
         await call.message.answer("❌ Hozircha foydalanuvchilar yo'q.")
@@ -491,21 +508,10 @@ async def send_user_page(chat_id: int, users: list[dict], page: int, total: int,
 async def users_page_cb(call: types.CallbackQuery):
     _, _, page_s, fmt = call.data.split("_", 3)
     page = int(page_s)
-    # Firestore cursor is intentionally not kept in RAM. Page navigation reads a
-    # bounded window by skipping only when necessary; suitable for the admin list.
-    # For very large registries, replace with a persisted cursor map.
-    users = await asyncio.to_thread(get_users_page_offset, page, 50)
+    users = await asyncio.to_thread(get_users_page, 50, (page - 1) * 50)
     total = await asyncio.to_thread(get_user_count)
     await send_user_page(call.message.chat.id, users, page, total, fmt)
     await call.answer()
-
-
-def get_users_page_offset(page: int, limit: int):
-    from database import get_db
-    from firebase_admin import firestore
-    q = get_db().collection("users").order_by("joined_at", direction=firestore.Query.DESCENDING).limit(limit * page)
-    docs = list(q.stream())
-    return [{"_doc_id": d.id, **d.to_dict()} for d in docs[-limit:]]
 
 
 @dp.callback_query(F.data == "adm_bc")
@@ -518,15 +524,11 @@ async def bc_cb(call: types.CallbackQuery, state: FSMContext):
 @dp.message(AdminStates.waiting_for_bc)
 async def bc_process(m: types.Message, state: FSMContext):
     await state.clear()
-    from database import get_db
     prog = await m.answer("⏳ Tarqatish boshlandi...")
     sent = 0
     failed = 0
-    # Stream one user at a time: no giant list in RAM.
     try:
-        docs = get_db().collection("users").stream()
-        for doc in docs:
-            uid = doc.to_dict().get("id") or doc.id
+        for uid in get_user_ids():
             try:
                 await bot.copy_message(chat_id=int(uid), from_chat_id=ADMIN_ID, message_id=m.message_id)
                 sent += 1

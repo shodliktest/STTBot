@@ -1,6 +1,6 @@
 """Telegram private-channel object storage.
 
-Telegram is used as object storage; Firestore stores only small references.
+Telegram is used as object storage; database.py keeps the small index in the same channel.
 The bot account must be an administrator in TELEGRAM_DB_CHANNEL_ID.
 """
 from __future__ import annotations

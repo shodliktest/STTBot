@@ -65,9 +65,9 @@ def get_transcripts_pagination_kb(user_id, current_page, total_pages, page_items
     # Raqamli tugmalarni qo'shish (1, 2, 3...)
     buttons = []
     for idx, item in enumerate(page_items):
-        # item['id'] bu Firestore dagi document ID
+        # callback_data limiti 64 bayt: hashning faqat boshi yuboriladi
         buttons.append(
-            InlineKeyboardBuilder().button(text=f"[{idx+1}]", callback_data=f"ts_sel_{item['id']}")
+            InlineKeyboardBuilder().button(text=f"[{idx+1}]", callback_data=f"ts_sel_{item['id'][:32]}")
         )
     
     # Raqamlarni bitta qatorga tizish
