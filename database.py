@@ -1,13 +1,15 @@
 """Telegram kanalidagi ma'lumotlar bazasi (Firebase o'rniga).
 
-Bot API kanal tarixini o'qiy olmaydi, shuning uchun butun baza bitta
-`stt_db.json.gz` hujjati sifatida kanalda PIN qilinadi:
+DB kanali (maxfiy, bot admin bo'lishi shart):
+  stt_manifest.json.gz          pin qilingan. Sozlamalar, statistika, kunlik statistika,
+                                fayl ko'rsatkichlari, zaxiralar ro'yxati.
+  stt_users.json.gz             barcha foydalanuvchilar (ism, qo'shilgan vaqt, faollik, sanoqlar).
+  stt_shard_XX.json.gz  (x256)  audio indeks. XX = SHA-256 hashning boshidagi 2 ta hex belgi.
+  stt_backup_YYYY-MM-DD.json.gz kunlik to'liq zaxira. Oxirgi 7 tasi saqlanadi.
 
-* ishga tushganda: get_chat(kanal).pinned_message -> yuklab olib, xotiraga o'qiladi;
-* o'zgarish bo'lsa: o'sha xabarning fayli joyida yangilanadi (har 10 soniyada);
-* kuniga bir marta: pin qilinmagan zaxira nusxa yuboriladi.
-
-Audio va script JSON fayllari avvalgidek kanalga alohida yuboriladi.
+Bot API xabarni message_id bo'yicha o'qib bera olmaydi. Shuning uchun har bir
+fayl uchun message_id (almashtirish/o'chirish uchun) va file_id (yuklab olish
+uchun) saqlanadi.
 """
 from __future__ import annotations
 
@@ -16,340 +18,555 @@ import copy
 import gzip
 import io
 import json
+import re
 import threading
 from typing import Any, Optional
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, InputMediaDocument
 
 from utils import get_uz_time
 
-DB_FILENAME = "stt_db.json.gz"
-SCHEMA_VERSION = 1
+SCHEMA = 2
+SHARD_PREFIXES = [f"{i:02x}" for i in range(256)]
+MANIFEST_NAME = "stt_manifest.json.gz"
+USERS_NAME = "stt_users.json.gz"
 SAVE_INTERVAL = 10
-# Bot API 20 MB dan katta faylni yuklab bera olmaydi.
-SIZE_WARNING = 15 * 1024 * 1024
+WARN_BYTES = 15 * 1024 * 1024  # Bot API 20 MB dan katta faylni yuklab bermaydi
+BACKUPS_KEEP = 7
+DAILY_KEEP = 400
+HASH_RE = re.compile(r"[0-9a-f]{64}")
 
-_STATS_DEFAULTS = {
-    "total_processed": 0,
-    "audio": 0,
-    "video": 0,
-    "format_txt": 0,
-    "format_chat": 0,
-    "page_views": 0,
+DEFAULT_CONFIG = {
+    "default_translation": "orig",
+    "default_view": "split",
+    "default_format": "txt",
+    "maintenance": False,
 }
-
-
-def _empty() -> dict:
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "users": {},
-        "stats": dict(_STATS_DEFAULTS),
-        "daily_stats": {},
-        "audio_index": {},
-        "meta": {},
-    }
-
-
-# Bot thread yozadi, Streamlit thread o'qiydi.
-_lock = threading.RLock()
-_data = _empty()
-_version = 0
-_saved_version = 0
-_message_id: Optional[int] = None
-_flush_lock: Optional[asyncio.Lock] = None
+STAT_KEYS = ("total_processed", "audio", "format_txt", "format_html", "format_chat",
+             "page_views", "transcripts_delivered")
 
 ready = threading.Event()
 load_error: Optional[str] = None
 
+_lock = threading.RLock()  # bot thread yozadi, Streamlit thread o'qiydi
+_manifest: dict = {}
+_manifest_ptr: dict = {}  # pin qilingan manifest: {"message_id", "file_id"}
+_users: dict[str, dict] = {}
+_shards: dict[str, dict] = {}  # prefix -> {"prefix", "records": {hash: rec}}
+_dirty_shards: set[str] = set()
+_dirty_users = False
+_dirty_manifest = False
+_chat_id = 0
+_flush_lock: Optional[asyncio.Lock] = None
+_shard_lock: Optional[asyncio.Lock] = None
 
-def _touch():
-    global _version
-    _version += 1
+
+# ================= KODLASH =================
+def _encode(obj: Any) -> bytes:
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return gzip.compress(raw, mtime=0)  # mtime=0: bir xil ma'lumot bir xil bayt
 
 
-def _require_ready():
-    # Baza o'qilmasdan yozilsa, eski ma'lumot ustidan yozib yuborish xavfi bor.
+def _decode(raw: bytes) -> Any:
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
+
+
+def _fresh_manifest() -> dict:
+    return {
+        "schema_version": SCHEMA,
+        "created_at": get_uz_time(),
+        "config": dict(DEFAULT_CONFIG),
+        "stats": {k: 0 for k in STAT_KEYS},
+        "daily": {},
+        "files": {},
+        "backups": [],
+        "last_backup": None,
+    }
+
+
+def _check_manifest(m: Any) -> dict:
+    if not isinstance(m, dict) or m.get("schema_version") != SCHEMA:
+        raise RuntimeError("Manifest versiyasi mos emas.")
+    m["config"] = {**DEFAULT_CONFIG, **m.get("config", {})}
+    m["stats"] = {**{k: 0 for k in STAT_KEYS}, **m.get("stats", {})}
+    for key, default in (("daily", {}), ("files", {}), ("backups", []), ("last_backup", None)):
+        m.setdefault(key, default)
+    return m
+
+
+def _require() -> None:
     if not ready.is_set():
         raise RuntimeError("Telegram bazasi hali yuklanmagan.")
 
 
-def _encode() -> tuple[bytes, int]:
-    with _lock:
-        raw = json.dumps(_data, ensure_ascii=False, separators=(",", ":"))
-        version = _version
-    return gzip.compress(raw.encode("utf-8")), version
+def _ptr(name: str) -> dict:
+    return _manifest["files"].setdefault(name, {})
 
 
-def decode(raw: bytes) -> dict:
-    """gzip yoki oddiy JSON bazani o'qiydi va tuzilishini tekshiradi."""
-    if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
-    data = json.loads(raw.decode("utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION or not isinstance(data.get("users"), dict):
-        raise ValueError("Bu STT baza fayli emas.")
-    base = _empty()
-    for key, value in data.items():
-        if key == "stats":
-            base["stats"].update(value)
-        else:
-            base[key] = value
-    return base
+def _add_user(rec: dict, uid: Any) -> None:
+    uid = str(uid)
+    ids = rec.setdefault("user_ids", [])
+    if uid not in ids:
+        ids.append(uid)
 
 
-# ================= TELEGRAM =================
-async def _create(bot: Bot, chat_id: int):
-    global _message_id, _saved_version
-    payload, version = _encode()
-    msg = await bot.send_document(
-        chat_id, BufferedInputFile(payload, filename=DB_FILENAME),
-        caption="🗄 STT DATABASE — o'chirmang va pindan olmang", disable_notification=True,
-    )
-    try:
-        await bot.pin_chat_message(chat_id, msg.message_id, disable_notification=True)
-    except Exception:
+def _trim_daily() -> None:
+    days = sorted(_manifest["daily"])
+    for day in days[:-DAILY_KEEP]:
+        del _manifest["daily"][day]
+
+
+# ================= TELEGRAM YORDAMCHILARI =================
+async def _call(fn, *args, **kwargs):
+    """Telegram 429 (retry_after) bersa kutib, qayta urinadi."""
+    for _ in range(4):
         try:
-            await bot.delete_message(chat_id, msg.message_id)
-        except Exception:
-            pass
-        raise
-    _message_id = msg.message_id
-    _saved_version = version
+            return await fn(*args, **kwargs)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after + 1)
+    return await fn(*args, **kwargs)
 
 
-async def load(bot: Bot, chat_id: int):
-    """Pin qilingan bazani o'qiydi; pin yo'q bo'lsa yangisini yaratadi."""
-    global _data, _message_id, _flush_lock, _version, _saved_version, load_error
-    _flush_lock = asyncio.Lock()  # har bir event loop uchun yangi
+async def _download(bot: Bot, file_id: str) -> bytes:
+    info = await _call(bot.get_file, file_id)
+    out = io.BytesIO()
+    await _call(bot.download_file, info.file_path, out)
+    return out.getvalue()
+
+
+async def _replace(bot: Bot, name: str, payload: bytes, caption: str, ptr: dict) -> dict:
+    """Mavjud xabardagi faylni almashtiradi. Xabar yo'q bo'lsa, yangisini yuboradi."""
+    if ptr.get("message_id"):
+        try:
+            res = await _call(
+                bot.edit_message_media,
+                media=InputMediaDocument(media=BufferedInputFile(payload, filename=name), caption=caption),
+                chat_id=_chat_id, message_id=ptr["message_id"],
+            )
+            if getattr(res, "document", None):
+                return {"message_id": ptr["message_id"], "file_id": res.document.file_id}
+        except TelegramBadRequest as exc:
+            low = str(exc).lower()
+            if not any(s in low for s in ("not found", "to edit", "can't be edited")):
+                raise
+    msg = await _call(bot.send_document, _chat_id, BufferedInputFile(payload, filename=name),
+                      caption=caption, disable_notification=True)
+    return {"message_id": msg.message_id, "file_id": msg.document.file_id}
+
+
+async def _write(bot: Bot, name: str, obj: Any, ptr: dict) -> None:
+    payload = _encode(obj)
+    if len(payload) > WARN_BYTES:
+        print(f"WARNING: {name} hajmi {len(payload)} bayt — 20 MB chegarasiga yaqin")
+    ptr.update(await _replace(bot, name, payload, f"🗄 {name} — {get_uz_time()}", ptr))
+
+
+async def _write_manifest(bot: Bot, manifest: dict) -> None:
+    old_id = _manifest_ptr.get("message_id")
+    payload = _encode(manifest)
+    ptr = await _replace(bot, MANIFEST_NAME, payload,
+                         f"🗄 STT MANIFEST — {get_uz_time()}\nO'chirmang va pindan olmang",
+                         dict(_manifest_ptr))
+    if ptr["message_id"] != old_id:
+        await _call(bot.pin_chat_message, _chat_id, ptr["message_id"], disable_notification=True)
+    _manifest_ptr.clear()
+    _manifest_ptr.update(ptr)
+
+
+# ================= YUKLASH / SAQLASH =================
+async def load(bot: Bot, chat_id: int) -> None:
+    """Bazani Telegram'dan o'qiydi. Pin yo'q bo'lsa, yangisini yaratadi."""
+    global _chat_id, _flush_lock, _shard_lock, _manifest, _users, load_error
+    global _dirty_users, _dirty_manifest
+    _flush_lock = asyncio.Lock()
+    _shard_lock = asyncio.Lock()
     if ready.is_set():
         return
     try:
         if not chat_id:
             raise RuntimeError("TELEGRAM_DB_CHANNEL_ID sozlanmagan.")
-        pinned = (await bot.get_chat(chat_id)).pinned_message
+        _chat_id = chat_id
+        pinned = (await _call(bot.get_chat, chat_id)).pinned_message
+
         if pinned is None:
-            with _lock:
-                _data = _empty()
-            await _create(bot, chat_id)
+            manifest, users = _fresh_manifest(), {}
+            await _write(bot, USERS_NAME, {"users": users}, manifest["files"].setdefault("users", {}))
+            _manifest_ptr.clear()
+            await _write_manifest(bot, manifest)
         else:
-            doc = getattr(pinned, "document", None)
-            if not doc or doc.file_name != DB_FILENAME:
-                raise RuntimeError(f"Kanalda pin qilingan xabar {DB_FILENAME} emas. Boshqa pinlarni olib tashlang.")
-            file_info = await bot.get_file(doc.file_id)
-            out = io.BytesIO()
-            await bot.download_file(file_info.file_path, out)
-            loaded = decode(out.getvalue())
-            with _lock:
-                _data = loaded
-                _version = _saved_version = 0
-            _message_id = pinned.message_id
+            doc = pinned.document
+            if doc is None or doc.file_name != MANIFEST_NAME:
+                raise RuntimeError(f"Kanalda pin qilingan xabar {MANIFEST_NAME} emas. Boshqa xabarni pindan oling.")
+            manifest = _check_manifest(_decode(await _download(bot, doc.file_id)))
+            _manifest_ptr.clear()
+            _manifest_ptr.update({"message_id": pinned.message_id, "file_id": doc.file_id})
+            uptr = manifest["files"].get("users")
+            if uptr and uptr.get("file_id"):
+                users = _decode(await _download(bot, uptr["file_id"]))["users"]
+            elif uptr:
+                raise RuntimeError("users fayli ko'rsatkichi buzilgan.")
+            else:
+                users = {}
+
+        with _lock:
+            _manifest = manifest
+            _users = users
+            _shards.clear()
+            _dirty_shards.clear()
+            _dirty_users = False
+            _dirty_manifest = False
+        load_error = None
+        ready.set()
     except Exception as exc:
         load_error = str(exc)
         raise
-    load_error = None
-    ready.set()
 
 
-async def flush(bot: Bot, chat_id: int):
-    """O'zgarish bo'lsa, kanaldagi bazani yangilaydi."""
-    global _saved_version
+async def _shard(bot: Bot, prefix: str) -> dict:
+    with _lock:
+        if prefix in _shards:
+            return _shards[prefix]
+    async with _shard_lock:
+        with _lock:
+            if prefix in _shards:
+                return _shards[prefix]
+            ptr = _manifest["files"].get(f"shard_{prefix}", {})
+        if ptr.get("file_id"):
+            obj = _decode(await _download(bot, ptr["file_id"]))
+        else:
+            obj = {"prefix": prefix, "records": {}}
+        obj.setdefault("records", {})
+        with _lock:
+            _shards[prefix] = obj
+        return obj
+
+
+async def flush(bot: Bot) -> None:
+    """Faqat o'zgargan qismlarni Telegram'da yangilaydi."""
+    global _dirty_shards, _dirty_users, _dirty_manifest
     if not ready.is_set():
         return
     async with _flush_lock:
-        if _version == _saved_version:
-            return
-        payload, version = _encode()
-        media = InputMediaDocument(
-            media=BufferedInputFile(payload, filename=DB_FILENAME),
-            caption=f"🗄 STT DATABASE — {get_uz_time()}\nO'chirmang va pindan olmang",
-        )
+        with _lock:
+            if not (_dirty_shards or _dirty_users or _dirty_manifest):
+                return
+            shards = {p: copy.deepcopy(_shards[p]) for p in _dirty_shards}
+            users = copy.deepcopy(_users) if _dirty_users else None
+            _dirty_shards = set()
+            _dirty_users = False
+            _dirty_manifest = False
         try:
-            await bot.edit_message_media(media=media, chat_id=chat_id, message_id=_message_id)
-            _saved_version = version
-        except TelegramBadRequest as exc:
-            if "not found" not in str(exc).lower():
-                raise
-            await _create(bot, chat_id)  # baza xabari o'chirilgan
+            for prefix, obj in shards.items():
+                await _write(bot, f"stt_shard_{prefix}.json.gz", obj, _ptr(f"shard_{prefix}"))
+            if users is not None:
+                await _write(bot, USERS_NAME, {"users": users}, _ptr("users"))
+            with _lock:
+                snapshot = copy.deepcopy(_manifest)
+            await _write_manifest(bot, snapshot)
+        except Exception:
+            with _lock:
+                _dirty_shards |= set(shards)
+                _dirty_users = _dirty_users or users is not None
+                _dirty_manifest = True
+            raise
 
 
-async def _daily_backup(bot: Bot, chat_id: int):
-    day = get_uz_time()[:10]
-    with _lock:
-        if _data["meta"].get("last_backup") == day or not _data["users"]:
-            return
-    payload, _ = _encode()
-    await bot.send_document(
-        chat_id, BufferedInputFile(payload, filename=f"stt_db_backup_{day}.json.gz"),
-        caption=f"💾 Kunlik zaxira — {day}", disable_notification=True,
-    )
-    with _lock:
-        _data["meta"]["last_backup"] = day
-        _touch()
-
-
-async def autosave(bot: Bot, chat_id: int, admin_id: int):
+async def autosave(bot: Bot, admin_id: int) -> None:
     failures = 0
-    warned_size = False
     while True:
         await asyncio.sleep(SAVE_INTERVAL)
         try:
-            await _daily_backup(bot, chat_id)
-            await flush(bot, chat_id)
+            await flush(bot)
+            await daily_backup(bot)
             failures = 0
-            if not warned_size and len(_encode()[0]) > SIZE_WARNING:
-                warned_size = True
-                await bot.send_message(admin_id, "⚠️ STT bazasi 15 MB dan oshdi. 20 MB dan keyin bot uni o'qiy olmaydi.")
         except Exception as exc:
             failures += 1
             print(f"DB save error: {exc}")
             if failures == 3:
                 try:
-                    await bot.send_message(admin_id, f"⚠️ STT bazasi kanalga saqlanmayapti: {exc}", parse_mode=None)
+                    await bot.send_message(admin_id, f"⚠️ STT bazasi saqlanmayapti: {exc}", parse_mode=None)
                 except Exception:
                     pass
 
 
-def merge(incoming: dict) -> tuple[int, int]:
-    """Import/tiklash: yo'q yozuvlarni qo'shadi. Qayta import qilish xavfsiz."""
-    _require_ready()
-    new_users = new_audio = 0
-    with _lock:
-        for uid, user in incoming["users"].items():
-            current = _data["users"].get(uid)
-            if current is None:
-                _data["users"][uid] = user
-                new_users += 1
-                continue
-            if user.get("joined_at"):
-                current["joined_at"] = min(current.get("joined_at") or user["joined_at"], user["joined_at"])
-            current["audio_count"] = max(current.get("audio_count", 0), user.get("audio_count", 0))
-        for file_hash, record in incoming.get("audio_index", {}).items():
-            current = _data["audio_index"].get(file_hash)
-            if current is None:
-                _data["audio_index"][file_hash] = record
-                new_audio += 1
-            else:
-                ids = set(current.get("user_ids", [])) | set(record.get("user_ids", []))
-                if record.get("user_id"):
-                    ids.add(record["user_id"])
-                current["user_ids"] = sorted(ids)
-        for key, value in incoming.get("stats", {}).items():
-            _data["stats"][key] = max(_data["stats"].get(key, 0), value)
-        for day, row in incoming.get("daily_stats", {}).items():
-            old = _data["daily_stats"].get(day, {}).get("new_users", 0)
-            _data["daily_stats"][day] = {"date": day, "new_users": max(old, row.get("new_users", 0))}
-        _touch()
-    return new_users, new_audio
-
-
-# ================= USERS / STATS =================
+# ================= FOYDALANUVCHILAR / STATISTIKA =================
 def update_user(user, added_audio: bool = False) -> bool:
-    _require_ready()
+    """Foydalanuvchini yangilaydi. Yangi bo'lsa True qaytaradi."""
+    global _dirty_users, _dirty_manifest
+    _require()
     uid = str(user.id)
     now = get_uz_time()
-    username = f"@{user.username}" if user.username else "Mavjud emas"
+    day = now[:10]
     with _lock:
-        record = _data["users"].get(uid)
-        is_new = record is None
+        rec = _users.get(uid)
+        is_new = rec is None
         if is_new:
-            record = _data["users"][uid] = {
-                "id": uid, "joined_at": now, "audio_count": 0, "last_audio_time": "Hali yubormagan",
+            rec = _users[uid] = {
+                "id": uid, "joined_at": now, "audio_count": 0,
+                "transcript_count": 0, "last_audio_time": "Hali yubormagan",
             }
-            day = _data["daily_stats"].setdefault(now[:10], {"date": now[:10], "new_users": 0})
-            day["new_users"] += 1
-        record.update(name=user.full_name, username=username, last_active=now)
+            _manifest["daily"].setdefault(day, {"date": day, "new_users": 0})["new_users"] += 1
+            _trim_daily()
+        rec.update(
+            name=user.full_name,
+            username=f"@{user.username}" if user.username else "Mavjud emas",
+            last_active=now,
+        )
         if added_audio:
-            record["audio_count"] = record.get("audio_count", 0) + 1
-            record["last_audio_time"] = now
-        _touch()
+            rec["audio_count"] = rec.get("audio_count", 0) + 1
+            rec["last_audio_time"] = now
+        _dirty_users = True
+        _dirty_manifest = True
     return is_new
 
 
-def _increment(*keys: str):
-    _require_ready()
+def record_transcript(user_id: Any) -> None:
+    """Foydalanuvchiga transkript yetkazilganda chaqiriladi."""
+    global _dirty_users
+    _require()
+    with _lock:
+        rec = _users.get(str(user_id))
+        if rec:
+            rec["transcript_count"] = rec.get("transcript_count", 0) + 1
+            rec["last_active"] = get_uz_time()
+            _dirty_users = True
+    bump_stats("transcripts_delivered")
+
+
+def bump_stats(*keys: str) -> None:
+    global _dirty_manifest
+    _require()
     with _lock:
         for key in keys:
-            _data["stats"][key] = _data["stats"].get(key, 0) + 1
-        _touch()
+            _manifest["stats"][key] = _manifest["stats"].get(key, 0) + 1
+        _dirty_manifest = True
 
 
-def update_stats(file_type: str, output_format: str):
-    _increment(
-        "total_processed",
-        "audio" if file_type == "audio" else "video",
-        "format_txt" if output_format == "txt" else "format_chat",
-    )
-
-
-def increment_page_view():
+def increment_page_view() -> None:
     try:
-        _increment("page_views")
+        bump_stats("page_views")
     except Exception as exc:
         print(f"Page view error: {exc}")
 
 
 def get_stats() -> dict[str, Any]:
     with _lock:
-        return dict(_data["stats"])
+        return dict(_manifest.get("stats", {}))
+
+
+def get_config() -> dict:
+    with _lock:
+        return dict(_manifest.get("config", DEFAULT_CONFIG))
+
+
+def set_config(key: str, value: Any) -> None:
+    global _dirty_manifest
+    _require()
+    with _lock:
+        _manifest["config"][key] = value
+        _dirty_manifest = True
 
 
 def get_user_count() -> int:
     with _lock:
-        return len(_data["users"])
+        return len(_users)
 
 
 def get_user_ids() -> list[str]:
     with _lock:
-        return list(_data["users"])
+        return list(_users)
 
 
 def get_users_page(limit: int = 50, offset: int = 0) -> list[dict]:
     with _lock:
-        users = sorted(_data["users"].values(), key=lambda u: u.get("joined_at", ""), reverse=True)
-        return copy.deepcopy(users[offset:offset + limit])
+        rows = sorted(_users.values(), key=lambda u: u.get("joined_at", ""), reverse=True)
+        return copy.deepcopy(rows[offset:offset + limit])
 
 
 def get_daily_user_growth(limit_days: int = 90) -> list[dict]:
     with _lock:
-        days = sorted(_data["daily_stats"])[-limit_days:]
-        return [dict(_data["daily_stats"][d]) for d in days]
+        days = sorted(_manifest.get("daily", {}))[-limit_days:]
+        return [dict(_manifest["daily"][d]) for d in days]
 
 
-# ================= AUDIO INDEX =================
-def get_audio_index(file_hash: str) -> Optional[dict]:
+# ================= AUDIO INDEKS (SHARD) =================
+async def get_audio_index(bot: Bot, file_hash: str) -> Optional[dict]:
+    _require()
+    shard = await _shard(bot, file_hash[:2])
     with _lock:
-        return copy.deepcopy(_data["audio_index"].get(file_hash))
+        rec = shard["records"].get(file_hash)
+        return copy.deepcopy(rec) if rec else None
 
 
-def save_audio_index(file_hash: str, data: dict):
-    _require_ready()
+async def save_audio(bot: Bot, file_hash: str, fields: dict, user_id: Any = None) -> None:
+    _require()
+    shard = await _shard(bot, file_hash[:2])
+    now = get_uz_time()
     with _lock:
-        record = _data["audio_index"].setdefault(file_hash, {})
-        ids = set(record.get("user_ids", []))
-        ids.update(str(x) for x in (record.get("user_id"), data.get("user_id")) if x)
-        record.update(data, file_hash=file_hash, updated_at=get_uz_time(), user_ids=sorted(ids))
-        _touch()
+        rec = shard["records"].setdefault(
+            file_hash, {"hash": file_hash, "created_at": now, "user_ids": [], "use_count": 0})
+        rec.update(fields)
+        rec["updated_at"] = now
+        if user_id is not None:
+            _add_user(rec, user_id)
+        _dirty_shards.add(file_hash[:2])
 
 
-def get_user_transcripts(user_id: str) -> list[dict]:
+async def reuse_audio(bot: Bot, file_hash: str, user_id: Any) -> None:
+    """Keshdan foydalanilganda: sanoq va oxirgi foydalanish vaqti yangilanadi."""
+    shard = await _shard(bot, file_hash[:2])
+    with _lock:
+        rec = shard["records"].get(file_hash)
+        if rec is None:
+            return
+        rec["use_count"] = rec.get("use_count", 0) + 1
+        rec["last_used_at"] = get_uz_time()
+        _add_user(rec, user_id)
+        _dirty_shards.add(file_hash[:2])
+
+
+async def find_audio(bot: Bot, key: str) -> Optional[dict]:
+    """Hash boshidagi belgilar bo'yicha topadi (callback_data uchun qisqa kalit)."""
+    key = key.lower()
+    if len(key) < 2 or not re.fullmatch(r"[0-9a-f]+", key):
+        return None
+    shard = await _shard(bot, key[:2])
+    with _lock:
+        for h, rec in shard["records"].items():
+            if h.startswith(key):
+                return copy.deepcopy(rec)
+    return None
+
+
+async def user_audio(bot: Bot, user_id: Any) -> list[dict]:
     uid = str(user_id)
-    with _lock:
-        rows = [
-            {"id": h, **copy.deepcopy(r)}
-            for h, r in _data["audio_index"].items()
-            if r.get("user_id") == uid or uid in r.get("user_ids", [])
-        ]
-    rows.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    rows = []
+    for prefix in SHARD_PREFIXES:
+        shard = await _shard(bot, prefix)
+        with _lock:
+            rows += [{**copy.deepcopy(r), "id": r["hash"]}
+                     for r in shard["records"].values() if uid in r.get("user_ids", [])]
+    rows.sort(key=lambda r: r.get("last_used_at") or r.get("created_at", ""), reverse=True)
     return rows
 
 
-def get_transcript_by_id(key: str) -> Optional[dict]:
-    """`key` — hashning boshi (callback_data 64 baytdan oshmasligi uchun)."""
-    if len(key) < 32:
-        return None
+# ================= ZAXIRA / IMPORT =================
+async def export_all(bot: Bot) -> dict:
+    _require()
+    records: dict[str, dict] = {}
+    for prefix in SHARD_PREFIXES:
+        shard = await _shard(bot, prefix)
+        with _lock:
+            records.update(copy.deepcopy(shard["records"]))
     with _lock:
-        for file_hash, record in _data["audio_index"].items():
-            if file_hash.startswith(key):
-                return copy.deepcopy(record)
-    return None
+        return {
+            "format": "stt-backup",
+            "schema_version": SCHEMA,
+            "created_at": get_uz_time(),
+            "config": copy.deepcopy(_manifest["config"]),
+            "stats": copy.deepcopy(_manifest["stats"]),
+            "daily": copy.deepcopy(_manifest["daily"]),
+            "users": copy.deepcopy(_users),
+            "records": records,
+        }
+
+
+def encode_backup(data: dict) -> bytes:
+    return _encode(data)
+
+
+def decode_backup(raw: bytes) -> dict:
+    """Yangi zaxira yoki eski Firebase eksporti (`audio_index`) formatini qabul qiladi."""
+    data = _decode(raw)
+    if not isinstance(data, dict) or "users" not in data:
+        raise ValueError("Bu STT zaxira fayli emas.")
+    if "records" in data:
+        return data
+    if "audio_index" not in data:
+        raise ValueError("Noma'lum zaxira formati.")
+    records = {}
+    for h, rec in data["audio_index"].items():
+        rec = dict(rec)
+        if not rec.get("user_ids") and rec.get("user_id"):
+            rec["user_ids"] = [str(rec["user_id"])]
+        records[h] = rec
+    return {
+        "users": data.get("users", {}),
+        "stats": data.get("stats", {}),
+        "daily": data.get("daily_stats", {}),
+        "config": data.get("config", {}),
+        "records": records,
+    }
+
+
+async def import_backup(bot: Bot, data: dict) -> tuple[int, int]:
+    """Yo'q yozuvlarni qo'shadi. Qayta import qilish xavfsiz (dublikat bo'lmaydi)."""
+    global _dirty_users, _dirty_manifest
+    _require()
+    new_users = new_records = 0
+    with _lock:
+        for uid, u in data.get("users", {}).items():
+            cur = _users.get(str(uid))
+            if cur is None:
+                _users[str(uid)] = {**u, "id": str(uid)}
+                new_users += 1
+            else:
+                joined = [v for v in (cur.get("joined_at"), u.get("joined_at")) if v]
+                if joined:
+                    cur["joined_at"] = min(joined)
+                for k in ("audio_count", "transcript_count"):
+                    cur[k] = max(cur.get(k, 0), u.get(k, 0))
+        for k, v in data.get("stats", {}).items():
+            if isinstance(v, (int, float)):
+                _manifest["stats"][k] = max(_manifest["stats"].get(k, 0), v)
+        for day, row in data.get("daily", {}).items():
+            old = _manifest["daily"].get(day, {}).get("new_users", 0)
+            _manifest["daily"][day] = {"date": day, "new_users": max(old, row.get("new_users", 0))}
+        _trim_daily()
+        _dirty_users = True
+        _dirty_manifest = True
+
+    for h, rec in data.get("records", {}).items():
+        if not HASH_RE.fullmatch(h):
+            continue
+        shard = await _shard(bot, h[:2])
+        with _lock:
+            cur = shard["records"].get(h)
+            if cur is None:
+                shard["records"][h] = {**rec, "hash": h}
+                new_records += 1
+            else:
+                for uid in rec.get("user_ids", []):
+                    _add_user(cur, uid)
+                cur["use_count"] = max(cur.get("use_count", 0), rec.get("use_count", 0))
+            _dirty_shards.add(h[:2])
+    return new_users, new_records
+
+
+async def daily_backup(bot: Bot) -> bool:
+    global _dirty_manifest
+    _require()
+    today = get_uz_time()[:10]
+    with _lock:
+        if _manifest.get("last_backup") == today or not _users:
+            return False
+    data = await export_all(bot)
+    name = f"stt_backup_{today}.json.gz"
+    msg = await _call(bot.send_document, _chat_id, BufferedInputFile(_encode(data), filename=name),
+                      caption=f"💾 Kunlik zaxira — {today}", disable_notification=True)
+    with _lock:
+        _manifest["backups"].append({"date": today, "message_id": msg.message_id, "file_id": msg.document.file_id})
+        old = _manifest["backups"][:-BACKUPS_KEEP]
+        _manifest["backups"] = _manifest["backups"][-BACKUPS_KEEP:]
+        _manifest["last_backup"] = today
+        _dirty_manifest = True
+    for item in old:
+        try:
+            await _call(bot.delete_message, _chat_id, item["message_id"])
+        except Exception:
+            pass
+    return True

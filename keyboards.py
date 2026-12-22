@@ -33,6 +33,7 @@ def get_format_kb():
     kb = InlineKeyboardBuilder()
     kb.button(text="📁 TXT Fayl (Hujjat)", callback_data="f_txt")
     kb.button(text="💬 Chat (Xabar)", callback_data="f_chat")
+    kb.button(text="🌐 HTML (interaktiv sahifa)", callback_data="f_html")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -42,6 +43,7 @@ def get_admin_kb():
     kb.button(text="📋 Userlar Ro'yxati", callback_data="adm_list_menu")
     kb.button(text="📁 Transkriptlarni ko'rish", callback_data="adm_view_ts") # YANGI
     kb.button(text="📢 Broadcast (Reklama)", callback_data="adm_bc")
+    kb.button(text="💾 Zaxira olish", callback_data="adm_backup")
     kb.button(text="📈 TGStat (Kengaytirilgan)", url="https://shodlikai.github.io/new_3/dastur.html") # Dashboardga ssilka
     kb.adjust(1)
     return kb.as_markup()
@@ -93,7 +95,8 @@ def get_transcript_format_kb(doc_id):
     kb = InlineKeyboardBuilder()
     kb.button(text="💬 Chatda o'qish", callback_data=f"ts_fmt_chat_{doc_id}")
     kb.button(text="📁 TXT Faylida olish", callback_data=f"ts_fmt_txt_{doc_id}")
-    kb.adjust(2)
+    kb.button(text="🌐 HTML sahifa", callback_data=f"ts_fmt_html_{doc_id}")
+    kb.adjust(2, 1)
     return kb.as_markup()
 
 

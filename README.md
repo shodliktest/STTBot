@@ -1,36 +1,63 @@
-# SHodlik AI STT — Telegram Object Storage Edition
+# SHodlik AI STT — Telegram Storage Edition
+
+Telegram bot: audio/voice → Whisper transkripsiya → TXT, HTML (interaktiv) yoki chat.
+Firebase ishlatilmaydi. Hamma ma'lumot Telegram kanallarida saqlanadi.
 
 ## Arxitektura
-- **Private Telegram channel:** yagona saqlash joyi. Firebase ishlatilmaydi.
-- **`stt_db.json.gz` (pin qilingan xabar):** users, statistika va `audio_index`. Bot ishga tushganda o'qiydi, o'zgarish bo'lsa har 10 soniyada yangilaydi.
-- **Kunlik zaxira:** `stt_db_backup_YYYY-MM-DD.json.gz`.
-- **Original audio/voice va script JSON fayllari** kanalga alohida yuboriladi.
-- `SHA-256(audio)` — deduplication kaliti.
 
-## Muhim qoidalar
-- Bot kanalda admin bo'lishi va **Post messages** hamda **Edit messages** huquqiga ega bo'lishi kerak.
-- Baza xabarini o'chirmang, pindan olmang va kanalda boshqa xabar pin qilmang.
-- Botning faqat bitta nusxasi ishlashi kerak.
-- To'satdan o'chib qolsa, oxirgi ~10 soniyadagi o'zgarishlar yo'qolishi mumkin.
+**1. DB kanali (maxfiy)** — baza. Bot kanalda admin bo'lishi kerak.
+- `stt_manifest.json.gz` — **pin qilingan**. Sozlamalar, umumiy statistika, kunlik statistika, fayllar ko'rsatkichlari, zaxiralar ro'yxati.
+- `stt_users.json.gz` — barcha foydalanuvchilar: ism, username, qo'shilgan vaqt, oxirgi faollik, yuborgan audio soni, olgan transkript soni.
+- `stt_shard_XX.json.gz` (256 ta) — audio indeks. `XX` = SHA-256 hashning boshidagi 2 ta hex belgi. Har bir audio uchun: hash, foydalanuvchilar, qayta ishlatilgan soni, Telegram `file_id`/`message_id` havolalari.
+- `stt_backup_YYYY-MM-DD.json.gz` — kunlik to'liq zaxira. Oxirgi 7 tasi saqlanadi.
 
-## Tiklash
-Zaxira faylini botga admin akkauntidan yuboring. Yo'q yozuvlar bazaga qo'shiladi.
+**2. Arxiv kanali (maxfiy)** — har bir audio uchun:
+- asl audio (`audio` yoki `voice`),
+- `stt_<hash>.txt` — transkript matni (vaqt belgilari bilan),
+- `stt_<hash>.html` — interaktiv sahifa,
+- `stt_<hash>.json` — bo'laklar (`segments`). Qayta render qilish va tarjima uchun manba.
+
+Tarjima keshlanmaydi: arxivda faqat asl transkript saqlanadi, tarjima har so'rovda hisoblanadi.
+
+**Muhim:** Bot API xabarni `message_id` bo'yicha o'qib bera olmaydi. Shuning uchun har bir fayl uchun `message_id` (almashtirish/o'chirish) va `file_id` (yuklab olish) saqlanadi.
+
+## Hajm chegaralari
+- Bot 20 MB dan katta faylni **yuklab** ololmaydi. Bazaning har bir fayli (shard, users, manifest) 15 MB dan oshganda ogohlantirish chiqadi.
+- Shardlash shu muammo uchun: 256 ta shard, har biri ~1/256 ma'lumot.
+- Zaxira fayli 20 MB dan katta bo'lsa, uni botga qaytarib yuklab bo'lmaydi.
+
+## Ishonchlilik
+- Ma'lumot har 10 soniyada faqat o'zgargan fayllarga yoziladi. Bot to'satdan to'xtasa, oxirgi ~10 soniyadagi o'zgarishlar yo'qolishi mumkin.
+- Telegram 429 (`retry_after`) xatolarida bot kutib qayta urinadi.
+- Bir vaqtda faqat bitta bot nusxasi ishlashi kerak.
+
+## Streamlit Secrets
+```toml
+BOT_TOKEN = "123456789:AAExample"
+ADMIN_ID = 1416457518
+TELEGRAM_DB_CHANNEL_ID = -1001234567890      # baza kanali
+ARCHIVE_CHANNEL_ID = -1009876543210          # audio va transkript arxivi
+WHISPER_MODEL = "base"
+```
+
+Kanallar:
+1. Ikkala kanalni yarating va **private** qiling.
+2. Botni ikkala kanalga **administrator** qiling: *Post messages*, *Edit messages of others*, *Pin messages*.
+3. DB kanalida boshqa xabarni pin qilmang. Baza pin qilingan manifestni topa olmasa, bot ishga tushmaydi.
+
+## Admin funksiyalari
+- Statistika, userlar ro'yxati (TXT yoki chat), broadcast.
+- Foydalanuvchi bo'yicha audiolar va transkriptlar (TXT/HTML/chat).
+- **💾 Zaxira olish** — hozirgi holatning to'liq nusxasi.
+- **Zaxira/import tiklash** — admin `stt_backup_*.json.gz` (yoki eski Firebase eksporti) faylini botga yuboradi. Mavjud yozuvlar takrorlanmaydi.
 
 ## Eski Firebase ma'lumotlarini ko'chirish (bir marta)
 ```bash
 pip install firebase-admin
 python tools/export_firebase.py service-account.json
 ```
-Hosil bo'lgan `stt_import.json.gz` faylini botga admin akkauntidan yuboring.
-`service-account.json` faylini repoga qo'shmang. Ko'chirib bo'lgach `tools/` papkasini o'chirishingiz mumkin.
-
-## Required Streamlit Secrets
-```toml
-BOT_TOKEN = "..."
-ADMIN_ID = 1416457518
-TELEGRAM_DB_CHANNEL_ID = -1001234567890
-WHISPER_MODEL = "base"
-```
+Hosil bo'lgan `stt_import.json.gz` faylini botga admin akkauntidan yuboring. `service-account.json` ni repoga qo'shmang.
 
 ## Deployment
-Use the root `main.py` as the Streamlit entry point.
+Streamlit'da root `main.py` — entry point. Bot shu jarayonda polling rejimida ishlaydi.
+Eslatma: Whisper va torch katta RAM talab qiladi. Community Cloud limiti past bo'lsa, `WHISPER_MODEL = "tiny"` yoki botni alohida servisga ajratish kerak.

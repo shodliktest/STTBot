@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import gc
 import hashlib
-import os
 import re
 from typing import Any
 
@@ -12,20 +11,17 @@ from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import whisper
 from deep_translator import GoogleTranslator
 
 import database
-from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, TELEGRAM_DB_CHANNEL_ID
-from database import (
-    update_user, update_stats, get_users_page, get_user_count, get_stats,
-    get_user_transcripts, get_transcript_by_id, get_audio_index,
-    save_audio_index, get_user_ids,
-)
+from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID
+from html_export import build_html, build_txt, clean_segments, stamp
 from telegram_storage import TelegramStorage
-from utils import get_uz_time, clean_text, delete_temp_files, format_time_stamp, split_html_text
+from utils import get_uz_time, clean_text, delete_temp_files, split_html_text
 from keyboards import (
     get_main_menu, get_tr_kb, get_split_kb, get_format_kb,
     get_admin_kb, get_list_format_kb, get_contact_kb,
@@ -34,13 +30,13 @@ from keyboards import (
 )
 from messages import (
     get_welcome_msg, get_guide_msg, get_new_user_admin_msg,
-    get_pechat_text, get_pechat_html, HELP_MSG, AUDIO_RECEIVED_MSG,
+    get_pechat_html, HELP_MSG, AUDIO_RECEIVED_MSG,
     VIEW_MODE_MSG, FORMAT_MODE_MSG,
 )
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-storage = TelegramStorage(bot)
+storage = TelegramStorage(bot, ARCHIVE_CHANNEL_ID)  # audio va transkriptlar arxivi
 
 
 class UserStates(StatesGroup):
@@ -52,7 +48,7 @@ class AdminStates(StatesGroup):
     waiting_for_user_id_ts = State()
 
 
-# One processing job at a time: this is deliberate for Community Cloud RAM safety.
+# Bir vaqtda bitta tahlil: Community Cloud RAM uchun ataylab.
 process_lock = asyncio.Lock()
 waiting_users = 0
 user_data: dict[int, dict[str, Any]] = {}
@@ -60,7 +56,7 @@ user_data: dict[int, dict[str, Any]] = {}
 
 @st.cache_resource(show_spinner=False)
 def load_whisper():
-    """Lazy-load Whisper only when the first uncached audio needs it."""
+    """Whisper faqat birinchi audio kelganda yuklanadi."""
     print(f"Loading Whisper model: {WHISPER_MODEL}")
     return whisper.load_model(WHISPER_MODEL)
 
@@ -73,55 +69,59 @@ def get_file_hash(filepath: str) -> str:
     return h.hexdigest()
 
 
-def _html_from_segments(segments: list[dict], tr_mode: str, view: str):
-    html_parts, txt_parts = [], []
-    total = max(1, len(segments))
-    for seg in segments:
-        raw = str(seg.get("text", "")).strip()
-        if not raw:
-            continue
-        stamp = format_time_stamp(float(seg.get("start", 0)))
-        tr_html, tr_txt = "", ""
-        if tr_mode != "orig":
-            target = "uz" if "uz" in tr_mode else tr_mode
-            try:
-                translated = await_translate_sync(raw, target)
-                if tr_mode == "uz_only":
-                    raw = translated
-                else:
-                    tr_html = f"\n└ <i>{clean_text(translated)}</i>"
-                    tr_txt = f"\n   ({translated})"
-            except Exception:
-                pass
-        if view == "split":
-            html_parts.append(f"<b>{stamp}</b> {clean_text(raw)}{tr_html}")
-            txt_parts.append(f"{stamp} {raw}{tr_txt}")
-        else:
-            html_parts.append(f"{clean_text(raw)}{tr_html}")
-            txt_parts.append(f"{raw}{tr_txt}")
-    return html_parts, txt_parts
-
-
-def await_translate_sync(text: str, target: str) -> str:
+def translate_text(text: str, target: str) -> str:
     return GoogleTranslator(source="auto", target=target).translate(text)
+
+
+async def build_segments(segments: list[dict], tr_lang: str) -> list[dict]:
+    """Tarjima rejimiga ko'ra: `tr` maydoniga tarjima qo'shadi yoki matnni almashtiradi.
+    Keshda faqat asl transkript saqlanadi, tarjima har so'rovda hisoblanadi."""
+    rows = clean_segments(segments)
+    if tr_lang == "orig":
+        return rows
+    target = "uz" if "uz" in tr_lang else tr_lang
+    for row in rows:
+        try:
+            translated = await asyncio.to_thread(translate_text, row["text"], target)
+        except Exception:
+            translated = ""
+        if tr_lang == "uz_only" and translated:
+            row["text"] = translated
+        else:
+            row["tr"] = translated
+    return rows
+
+
+def chat_html_parts(rows: list[dict], view: str) -> str:
+    blocks = []
+    for row in rows:
+        head = f"<b>[{stamp(row['start'])}]</b> " if view == "split" else ""
+        block = head + clean_text(row["text"])
+        if row["tr"]:
+            block += f"\n└ <i>{clean_text(row['tr'])}</i>"
+        blocks.append(block)
+    return "\n\n".join(blocks)
+
+
+async def _send_bytes(chat_id: int, reply_to: int, raw: bytes, filename: str, caption: str):
+    await bot.send_document(
+        chat_id=chat_id, document=BufferedInputFile(raw, filename=filename),
+        caption=caption, reply_to_message_id=reply_to, parse_mode="HTML",
+    )
 
 
 @dp.message(Command("start"))
 async def cmd_start(m: types.Message):
     try:
-        is_new = await asyncio.to_thread(update_user, m.from_user, False)
+        is_new = database.update_user(m.from_user, False)
         if is_new:
             try:
                 u_link = f"@{m.from_user.username}" if m.from_user.username else "Mavjud emas"
                 msg = get_new_user_admin_msg(m.from_user.full_name, m.from_user.id, u_link, get_uz_time())
                 await bot.send_message(ADMIN_ID, msg, parse_mode="HTML")
-                await storage.save_json({
-                    "schema_version": 1, "type": "user", "id": str(m.from_user.id),
-                    "name": m.from_user.full_name, "username": u_link,
-                    "created_at": get_uz_time(),
-                }, f"user_{m.from_user.id}.json", "SHodlik AI USER BACKUP")
             except Exception as e:
-                print(f"new user backup error: {e}")
+                print(f"new user notify error: {e}")
+        await database.flush(bot)
         await m.answer(get_welcome_msg(m.from_user.first_name), reply_markup=get_main_menu(m.from_user.id), parse_mode="HTML")
     except Exception as e:
         await m.answer("❌ Server bazasiga ulanishda vaqtinchalik xatolik. Keyinroq urinib ko'ring.")
@@ -163,14 +163,19 @@ async def feedback_done(m: types.Message, state: FSMContext):
         await m.answer("❌ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
 
 
-@dp.message(F.chat.id == ADMIN_ID, F.document.file_name.regexp(r"^stt_(db|import).*\.json(\.gz)?$"))
-async def import_database(m: types.Message):
-    """Admin yuborgan zaxira/import faylini bazaga qo'shadi."""
+def _is_backup_file(m: types.Message) -> bool:
+    name = m.document.file_name if m.document else None
+    return bool(name and re.fullmatch(r"stt_(backup|import).*\.json(\.gz)?", name))
+
+
+@dp.message(F.chat.id == ADMIN_ID, _is_backup_file)
+async def import_backup_handler(m: types.Message):
+    """Admin zaxira faylini yuborsa, yo'q yozuvlar bazaga qo'shiladi."""
     try:
-        incoming = database.decode(await storage.download_file_id(m.document.file_id))
-        users, audio = await asyncio.to_thread(database.merge, incoming)
-        await database.flush(bot, TELEGRAM_DB_CHANNEL_ID)
-        await m.answer(f"✅ Import tugadi.\nYangi userlar: {users}\nYangi audio yozuvlar: {audio}")
+        data = database.decode_backup(await storage.download_file_id(m.document.file_id))
+        users, records = await database.import_backup(bot, data)
+        await database.flush(bot)
+        await m.answer(f"✅ Import tugadi.\nYangi userlar: {users}\nYangi audio yozuvlar: {records}")
     except Exception as e:
         await m.answer(f"❌ Import xatosi: {e}")
 
@@ -192,11 +197,14 @@ async def admin_reply_to_user(m: types.Message):
 async def handle_audio_file(m: types.Message):
     file_id = m.audio.file_id if m.audio else m.voice.file_id
     file_size = m.audio.file_size if m.audio else m.voice.file_size
+    if database.get_config().get("maintenance") and m.from_user.id != ADMIN_ID:
+        await m.answer("🛠 Bot hozir texnik ishlarda. Keyinroq urinib ko'ring.")
+        return
     if file_size and file_size > 20 * 1024 * 1024:
         await m.answer("❌ <b>Hajm 20MB dan oshmasligi kerak.</b>", parse_mode="HTML")
         return
 
-    await asyncio.to_thread(update_user, m.from_user, True)
+    database.update_user(m.from_user, True)
     u_tag = f"@{m.from_user.username}" if m.from_user.username else m.from_user.full_name
     audio_name = m.audio.file_name if m.audio and m.audio.file_name else "Voice_Message"
     user_data[m.chat.id] = {
@@ -242,8 +250,9 @@ async def run_analysis(call: types.CallbackQuery):
     waiting_users += 1
     wait_msg = await call.message.answer(f"⏳ <b>Navbat:</b> {waiting_users}\nAI ishga tushmoqda...", parse_mode="HTML")
 
+    ext = "html" if fmt == "html" else "txt"
     a_path = f"/tmp/stt_{chat_id}_{data['mid']}.bin"
-    r_path = f"/tmp/stt_{chat_id}_{data['mid']}.txt"
+    r_path = f"/tmp/stt_{chat_id}_{data['mid']}.{ext}"
     try:
         async with process_lock:
             await _process_audio(chat_id, data, fmt, wait_msg, a_path, r_path)
@@ -258,6 +267,48 @@ async def run_analysis(call: types.CallbackQuery):
         user_data.pop(chat_id, None)
         waiting_users = max(0, waiting_users - 1)
         gc.collect()
+
+
+async def _transcribe(a_path: str) -> list[dict]:
+    model = load_whisper()
+    result = None
+    try:
+        result = await asyncio.to_thread(model.transcribe, a_path, fp16=False)
+        return [
+            {"start": float(s.get("start", 0)), "end": float(s.get("end", 0)), "text": str(s.get("text", ""))}
+            for s in result.get("segments", [])
+        ]
+    finally:
+        del result
+        gc.collect()
+
+
+async def _archive_new(file_hash: str, segments: list[dict], data: dict, chat_id: int, saved_media: dict | None) -> dict:
+    """Yangi audio uchun arxiv: audio, transkript JSON, TXT va HTML. Yozuv maydonlarini qaytaradi."""
+    rows = clean_segments(segments)
+    name = data.get("audio_name", "Audio")
+    base = f"stt_{file_hash[:16]}"
+    created = get_uz_time()
+    txt_msg = await storage.save_document(build_txt(rows, "split").encode("utf-8"), f"{base}.txt", "STT TXT")
+    html_msg = await storage.save_document(
+        build_html(rows, name, source="SHodlik AI STT", created=created).encode("utf-8"),
+        f"{base}.html", "STT HTML")
+    json_msg = await storage.save_json(
+        {"schema_version": 1, "file_hash": file_hash, "audio_name": name, "created_at": created, "segments": rows},
+        f"{base}.json", "STT TRANSCRIPT")
+    return {
+        "status": "completed",
+        "audio_name": name,
+        "audio_message_id": saved_media["message_id"] if saved_media else None,
+        "audio_file_id": saved_media["file_id"] if saved_media else data["fid"],
+        "transcript_message_id": json_msg.message_id,
+        "transcript_file_id": json_msg.document.file_id,
+        "txt_file_id": txt_msg.document.file_id,
+        "html_file_id": html_msg.document.file_id,
+        "segments_count": len(rows),
+        "created_at": created,
+        "source_file_id": data["fid"],
+    }
 
 
 async def _process_audio(chat_id: int, data: dict, fmt: str, wait_msg: types.Message, a_path: str, r_path: str):
@@ -276,164 +327,77 @@ async def _process_audio(chat_id: int, data: dict, fmt: str, wait_msg: types.Mes
     await bot.download_file(f_info.file_path, a_path)
     file_hash = await asyncio.to_thread(get_file_hash, a_path)
 
-    await progress(20, "Index tekshirilmoqda...")
-    index = await asyncio.to_thread(get_audio_index, file_hash)
+    await progress(20, "Arxiv tekshirilmoqda...")
+    index = await database.get_audio_index(bot, file_hash)
 
     segments = None
-    if index and index.get("status") == "completed" and index.get("script_file_id"):
-        await progress(40, "⚡ Tayyor script Telegram bazasidan olinmoqda...")
+    if index and index.get("status") == "completed" and index.get("transcript_file_id"):
+        await progress(40, "⚡ Tayyor transkript arxivdan olinmoqda...")
         try:
-            payload = await storage.load_json(index["script_file_id"])
-            segments = payload.get("segments")
+            segments = (await storage.load_json(index["transcript_file_id"])).get("segments")
         except Exception as e:
-            print(f"Telegram cache read failed: {e}")
+            print(f"Archive read failed: {e}")
             segments = None
 
-    if not segments:
-        await progress(25, "Audio Telegram bazasiga saqlanmoqda...")
+    if segments:
+        archive = index
+        await database.reuse_audio(bot, file_hash, chat_id)
+    else:
+        await progress(25, "Audio arxivga saqlanmoqda...")
         try:
-            media_kind = "voice" if data.get("is_voice") else "audio"
-            saved_media = await storage.save_audio(data["fid"], media_kind, data.get("audio_name"))
-            db_audio_msg_id = saved_media["message_id"]
-            db_audio_file_id = saved_media["file_id"]
+            saved_media = await storage.save_audio(
+                data["fid"], "voice" if data.get("is_voice") else "audio", data.get("audio_name"))
         except Exception as e:
-            print(f"Telegram audio storage error: {e}")
-            db_audio_msg_id = None
-            db_audio_file_id = None
+            print(f"Archive audio error: {e}")
+            saved_media = None
 
         await progress(35, "AI tahlil qilmoqda...")
-        model = load_whisper()
-        result = None
-        try:
-            result = await asyncio.to_thread(model.transcribe, a_path, fp16=False)
-            segments = [
-                {"start": float(s.get("start", 0)), "end": float(s.get("end", 0)), "text": str(s.get("text", ""))}
-                for s in result.get("segments", [])
-            ]
-        finally:
-            del result
-            gc.collect()
-
+        segments = await _transcribe(a_path)
         if not segments:
             raise RuntimeError("Audio ichidan nutq topilmadi.")
 
-        await asyncio.to_thread(
-            save_audio_index, file_hash,
-            {
-                "status": "processing",
-                "user_id": str(chat_id),
-                "audio_name": data.get("audio_name", "Audio"),
-                "audio_message_id": db_audio_msg_id,
-                "audio_file_id": db_audio_file_id or data["fid"],
-                "source_file_id": data["fid"],
-                "created_at": get_uz_time(),
-            },
-        )
-    else:
-        db_audio_msg_id = index.get("audio_message_id")
-        db_audio_file_id = index.get("audio_file_id")
+        await progress(60, "Transkript arxivlanmoqda...")
+        archive = await _archive_new(file_hash, segments, data, chat_id, saved_media)
+        await database.save_audio(bot, file_hash, archive, user_id=chat_id)
 
-    await progress(70, "Tarjima va natija tayyorlanmoqda...")
-    # Translation is blocking, so each call runs in a worker thread.
-    html_parts, txt_parts = [], []
-    total = max(1, len(segments))
-    for i, seg in enumerate(segments):
-        raw = str(seg.get("text", "")).strip()
-        if not raw:
-            continue
-        stamp = format_time_stamp(float(seg.get("start", 0)))
-        tr_html, tr_txt = "", ""
-        if data["tr_lang"] != "orig":
-            target = "uz" if "uz" in data["tr_lang"] else data["tr_lang"]
-            try:
-                translated = await asyncio.to_thread(await_translate_sync, raw, target)
-                if data["tr_lang"] == "uz_only":
-                    raw = translated
-                else:
-                    tr_html = f"\n└ <i>{clean_text(translated)}</i>"
-                    tr_txt = f"\n   ({translated})"
-            except Exception:
-                pass
-        if data["view"] == "split":
-            html_parts.append(f"<b>{stamp}</b> {clean_text(raw)}{tr_html}")
-            txt_parts.append(f"{stamp} {raw}{tr_txt}")
-        else:
-            html_parts.append(f"{clean_text(raw)}{tr_html}")
-            txt_parts.append(f"{raw}{tr_txt}")
-        if i % max(1, total // 5) == 0:
-            await progress(70 + int(i / total * 20), "Tarjima tayyorlanmoqda...")
-
+    await progress(75, "Tarjima va natija tayyorlanmoqda...")
+    rows = await build_segments(segments, data["tr_lang"])
+    name = data.get("audio_name", "Audio")
     bot_me = await bot.get_me()
     now = get_uz_time()
-    pechat_txt = get_pechat_text(data["uname"], bot_me.username, now)
     pechat_html = get_pechat_html(data["uname"], bot_me.username, now)
-    full_txt = "\n\n".join(txt_parts) + pechat_txt
-    full_html = "\n\n".join(html_parts) + pechat_html
+    original = data["tr_lang"] == "orig"
 
-    payload = {
-        "schema_version": 1,
-        "file_hash": file_hash,
-        "audio_name": data.get("audio_name", "Audio"),
-        "user_id": str(chat_id),
-        "created_at": now,
-        "settings": {"translation": data["tr_lang"], "view": data["view"], "format": fmt},
-        "segments": segments,
-        "text": full_txt,
-        "html": full_html,
-    }
-
-    # If the script was not cached, save its JSON object to Telegram and put only
-    # references in the database. If it was cached, reuse the original script file.
-    script_file_id = index.get("script_file_id") if index else None
-    script_message_id = index.get("script_message_id") if index else None
-    if not script_file_id:
-        await progress(93, "Script Telegram bazasiga saqlanmoqda...")
-        script_msg = await storage.save_json(payload, f"stt_{file_hash[:16]}.json", "SHodlik AI STT script")
-        if not script_msg.document:
-            raise RuntimeError("Telegram script document yuborilmadi.")
-        script_file_id = script_msg.document.file_id
-        script_message_id = script_msg.message_id
-
-    await asyncio.to_thread(
-        save_audio_index, file_hash,
-        {
-            "status": "completed",
-            "user_id": str(chat_id),
-            "audio_name": data.get("audio_name", "Audio"),
-            "audio_file_id": db_audio_file_id or data["fid"],
-            "source_file_id": data["fid"],
-            "audio_message_id": db_audio_msg_id,
-            "script_file_id": script_file_id,
-            "script_message_id": script_message_id,
-            "segments_count": len(segments),
-            "created_at": index.get("created_at", now) if index else now,
-            "last_used_at": now,
-        },
-    )
-    await asyncio.to_thread(update_stats, "audio", fmt)
-    try:
-        await database.flush(bot, TELEGRAM_DB_CHANNEL_ID)
-    except Exception as e:
-        print(f"DB save error: {e}")  # autosave qayta urinadi
-
-    await progress(97, "Natija yuborilmoqda...")
+    await progress(95, "Natija yuborilmoqda...")
     if fmt == "txt":
-        with open(r_path, "w", encoding="utf-8") as f:
-            f.write(full_txt)
-        await bot.send_document(
-            chat_id=chat_id,
-            document=types.FSInputFile(r_path),
-            caption=pechat_html,
-            reply_to_message_id=data["mid"],
-            parse_mode="HTML",
-        )
+        if original and data["view"] == "split" and archive.get("txt_file_id"):
+            await bot.send_document(chat_id=chat_id, document=archive["txt_file_id"], caption=pechat_html,
+                                    reply_to_message_id=data["mid"], parse_mode="HTML")
+        else:
+            raw = build_txt(rows, data["view"]).encode("utf-8")
+            await _send_bytes(chat_id, data["mid"], raw, f"{name}.txt", pechat_html)
+    elif fmt == "html":
+        if original and archive.get("html_file_id"):
+            await bot.send_document(chat_id=chat_id, document=archive["html_file_id"], caption=pechat_html,
+                                    reply_to_message_id=data["mid"], parse_mode="HTML")
+        else:
+            html_doc = build_html(rows, name, source="SHodlik AI STT", created=now).encode("utf-8")
+            await _send_bytes(chat_id, data["mid"], html_doc, f"{name}.html", pechat_html)
     else:
+        full_html = chat_html_parts(rows, data["view"]) + pechat_html
         for chunk in split_html_text(full_html):
             try:
                 await bot.send_message(chat_id, chunk, parse_mode="HTML", reply_to_message_id=data["mid"])
             except Exception:
                 await bot.send_message(chat_id, clean_text(chunk), reply_to_message_id=data["mid"])
             await asyncio.sleep(0.8)
+
+    database.bump_stats("audio", "total_processed", f"format_{fmt}")
+    database.record_transcript(chat_id)
+    try:
+        await database.flush(bot)
+    except Exception as e:
+        print(f"DB save error: {e}")  # autosave qayta urinadi
     await progress(100, "Tayyor! ✅")
     await asyncio.sleep(0.5)
     try:
@@ -450,17 +414,28 @@ async def admin_main(m: types.Message):
 
 @dp.callback_query(F.data == "adm_stats")
 async def stats_cb(call: types.CallbackQuery):
-    s = await asyncio.to_thread(get_stats)
+    s = database.get_stats()
     msg = (
         f"📊 <b>Statistika:</b>\n\n"
-        f"👥 Userlar: {await asyncio.to_thread(get_user_count)}\n"
+        f"👥 Userlar: {database.get_user_count()}\n"
         f"🔄 Jami tahlillar: {s.get('total_processed', 0)}\n"
         f"🎙 Audiodan: {s.get('audio', 0)}\n"
         f"📄 TXT: {s.get('format_txt', 0)}\n"
-        f"💬 Chat: {s.get('format_chat', 0)}"
+        f"🌐 HTML: {s.get('format_html', 0)}\n"
+        f"💬 Chat: {s.get('format_chat', 0)}\n"
+        f"📚 Yetkazilgan transkriptlar: {s.get('transcripts_delivered', 0)}"
     )
     await call.message.answer(msg, parse_mode="HTML")
     await call.answer()
+
+
+@dp.callback_query(F.data == "adm_backup")
+async def backup_cb(call: types.CallbackQuery):
+    await call.answer("Zaxira tayyorlanmoqda...")
+    data = await database.export_all(bot)
+    name = f"stt_backup_{get_uz_time()[:10]}.json.gz"
+    await bot.send_document(call.message.chat.id, BufferedInputFile(database.encode_backup(data), filename=name),
+                            caption=f"💾 Zaxira — {len(data['users'])} user, {len(data['records'])} audio")
 
 
 @dp.callback_query(F.data == "adm_list_menu")
@@ -473,8 +448,8 @@ async def list_menu_cb(call: types.CallbackQuery):
 async def generate_user_list(call: types.CallbackQuery):
     fmt = call.data.replace("list_", "")
     await call.message.delete()
-    users = await asyncio.to_thread(get_users_page, 50)
-    total = await asyncio.to_thread(get_user_count)
+    users = database.get_users_page(50, 0)
+    total = database.get_user_count()
     if not users:
         await call.message.answer("❌ Hozircha foydalanuvchilar yo'q.")
         return
@@ -487,19 +462,18 @@ async def send_user_page(chat_id: int, users: list[dict], page: int, total: int,
     for i, u in enumerate(users, start_no + 1):
         lines.append(
             f"<b>{i}. {clean_text(u.get('name','Nomsiz'))}</b>\n"
-            f"🆔 <code>{u.get('id','')}</code> | 🎧 {u.get('audio_count',0)} ta\n"
-            f"📅 {u.get('joined_at','-')} | ⏳ {u.get('last_audio_time','-')}\n"
+            f"🆔 <code>{u.get('id','')}</code>\n"
+            f"📅 Qo'shilgan: {u.get('joined_at','-')} | 🕒 Oxirgi faollik: {u.get('last_active','-')}\n"
+            f"🎧 Yuborgan audio: {u.get('audio_count',0)} | 📚 Olgan transkript: {u.get('transcript_count',0)}\n"
         )
     text = "\n".join(lines)
     if fmt == "chat":
         for chunk in split_html_text(text):
             await bot.send_message(chat_id, chunk, parse_mode="HTML")
     else:
-        path = f"/tmp/users_{page}.txt"
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(re.sub(r"<[^>]+>", "", text))
-        await bot.send_document(chat_id, types.FSInputFile(path), caption=f"📋 Userlar — {page}-sahifa")
-        delete_temp_files(path)
+        raw = re.sub(r"<[^>]+>", "", text).encode("utf-8")
+        await bot.send_document(chat_id, BufferedInputFile(raw, filename=f"users_{page}.txt"),
+                                caption=f"📋 Userlar — {page}-sahifa")
     if page * 50 < total:
         await bot.send_message(chat_id, "➡️ Keyingi sahifa:", reply_markup=get_user_list_pagination_kb(page, fmt, has_next=True, has_prev=(page > 1)))
 
@@ -508,8 +482,8 @@ async def send_user_page(chat_id: int, users: list[dict], page: int, total: int,
 async def users_page_cb(call: types.CallbackQuery):
     _, _, page_s, fmt = call.data.split("_", 3)
     page = int(page_s)
-    users = await asyncio.to_thread(get_users_page, 50, (page - 1) * 50)
-    total = await asyncio.to_thread(get_user_count)
+    users = database.get_users_page(50, (page - 1) * 50)
+    total = database.get_user_count()
     await send_user_page(call.message.chat.id, users, page, total, fmt)
     await call.answer()
 
@@ -527,21 +501,18 @@ async def bc_process(m: types.Message, state: FSMContext):
     prog = await m.answer("⏳ Tarqatish boshlandi...")
     sent = 0
     failed = 0
-    try:
-        for uid in get_user_ids():
+    for uid in database.get_user_ids():
+        try:
+            await bot.copy_message(chat_id=int(uid), from_chat_id=ADMIN_ID, message_id=m.message_id)
+            sent += 1
+            await asyncio.sleep(0.08)
+        except Exception:
+            failed += 1
+        if (sent + failed) % 25 == 0:
             try:
-                await bot.copy_message(chat_id=int(uid), from_chat_id=ADMIN_ID, message_id=m.message_id)
-                sent += 1
-                await asyncio.sleep(0.08)
+                await prog.edit_text(f"⏳ Tarqatilmoqda... {sent+failed}\n✅ {sent} | ❌ {failed}")
             except Exception:
-                failed += 1
-            if (sent + failed) % 25 == 0:
-                try:
-                    await prog.edit_text(f"⏳ Tarqatilmoqda... {sent+failed}\n✅ {sent} | ❌ {failed}")
-                except Exception:
-                    pass
-    except Exception as e:
-        print(f"broadcast error: {e}")
+                pass
     await prog.edit_text(f"✅ Tugadi.\nYuborildi: {sent}\nXato/bloklagan: {failed}")
 
 
@@ -557,9 +528,9 @@ async def process_ts_search(m: types.Message, state: FSMContext):
     await state.clear()
     uid = (m.text or "").strip()
     msg = await m.answer("⏳ Qidirilmoqda...")
-    records = await asyncio.to_thread(get_user_transcripts, uid)
+    records = await database.user_audio(bot, uid)
     if not records:
-        await msg.edit_text(f"❌ <code>{uid}</code> bo'yicha tahlil topilmadi.", parse_mode="HTML")
+        await msg.edit_text(f"❌ <code>{clean_text(uid)}</code> bo'yicha tahlil topilmadi.", parse_mode="HTML")
         return
     await show_transcript_page(msg, uid, records, 1)
 
@@ -570,14 +541,15 @@ async def show_transcript_page(message: types.Message, user_id: str, records: li
     items = records[(page-1)*per:page*per]
     text = f"📂 <b>User:</b> <code>{user_id}</code>\n📊 <b>Jami:</b> {len(records)}\n📄 <b>Sahifa:</b> {page}/{total_pages}\n\n"
     for idx, item in enumerate(items, 1):
-        text += f"<b>[{idx}]</b> 🎵 {clean_text(item.get('audio_name','Nomsiz'))}\n🕒 {item.get('created_at','-')}\n\n"
+        text += (f"<b>[{idx}]</b> 🎵 {clean_text(item.get('audio_name','Nomsiz'))}\n"
+                 f"🕒 {item.get('created_at','-')} | 🔁 Qayta ishlatilgan: {item.get('use_count', 0)}\n\n")
     await message.edit_text(text, reply_markup=get_transcripts_pagination_kb(user_id, page, total_pages, items), parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("ts_pg_"))
 async def ts_pagination_handler(call: types.CallbackQuery):
     _, _, uid, page_s = call.data.split("_", 3)
-    records = await asyncio.to_thread(get_user_transcripts, uid)
+    records = await database.user_audio(bot, uid)
     await show_transcript_page(call.message, uid, records, int(page_s))
     await call.answer()
 
@@ -589,30 +561,40 @@ async def ts_select_handler(call: types.CallbackQuery):
     await call.answer()
 
 
+async def _send_archived(chat_id: int, record: dict, fmt: str):
+    """Arxivdagi tayyor fayl bo'lsa, shuni yuboradi; bo'lmasa transkript JSON'dan hosil qiladi."""
+    file_key = {"txt": "txt_file_id", "html": "html_file_id"}.get(fmt)
+    if file_key and record.get(file_key):
+        await bot.send_document(chat_id, record[file_key], caption=f"📂 {clean_text(record.get('audio_name', ''))}")
+        return
+    payload = await storage.load_json(record["transcript_file_id"])
+    rows = clean_segments(payload.get("segments", []))
+    name = record.get("audio_name", "Audio")
+    if fmt == "txt":
+        await bot.send_document(chat_id, BufferedInputFile(build_txt(rows).encode("utf-8"), filename=f"{name}.txt"),
+                                caption="📂 So'ralgan tahlil")
+    elif fmt == "html":
+        raw = build_html(rows, name, source="SHodlik AI STT", created=record.get("created_at")).encode("utf-8")
+        await bot.send_document(chat_id, BufferedInputFile(raw, filename=f"{name}.html"), caption="📂 So'ralgan tahlil")
+    else:
+        for chunk in split_html_text(chat_html_parts(rows, "split")):
+            await bot.send_message(chat_id, chunk, parse_mode="HTML")
+            await asyncio.sleep(0.4)
+
+
 @dp.callback_query(F.data.startswith("ts_fmt_"))
 async def ts_send_handler(call: types.CallbackQuery):
     parts = call.data.split("_", 3)
     fmt, key = parts[2], parts[3]
-    record = await asyncio.to_thread(get_transcript_by_id, key)
+    record = await database.find_audio(bot, key)
     await call.message.delete()
-    if not record or not record.get("script_file_id"):
-        await call.message.answer("❌ Telegram bazasidagi script topilmadi.")
+    if not record or not record.get("transcript_file_id"):
+        await call.message.answer("❌ Arxivdagi transkript topilmadi.")
         return
     try:
-        payload = await storage.load_json(record["script_file_id"])
-        full_text = payload.get("text", "Matn bo'sh")
-        if fmt == "txt":
-            path = f"/tmp/admin_ts_{key}.txt"
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(full_text)
-            await bot.send_document(call.message.chat.id, types.FSInputFile(path), caption="📂 So'ralgan tahlil")
-            delete_temp_files(path)
-        else:
-            for chunk in split_html_text(payload.get("html") or clean_text(full_text)):
-                await bot.send_message(call.message.chat.id, chunk, parse_mode="HTML")
-                await asyncio.sleep(0.4)
+        await _send_archived(call.message.chat.id, record, fmt)
     except Exception as e:
-        await call.message.answer(f"❌ Telegram DB o'qilmadi: {e}")
+        await call.message.answer(f"❌ Arxivdan o'qilmadi: {e}")
 
 
 @dp.message(F.text == "🌐 Saytga kirish")
@@ -627,3 +609,4 @@ async def unknown_handler(m: types.Message):
     if m.text in ["🎧 Tahlil boshlash", "🌐 Saytga kirish", "👨‍💻 Bog'lanish", "ℹ️ Yordam", "🔑 Admin Panel"]:
         return
     await m.answer(get_guide_msg(m.from_user.first_name), reply_markup=get_main_menu(m.from_user.id), parse_mode="HTML")
+

@@ -30,7 +30,7 @@ def run_bot_in_background():
             except Exception as e:
                 print(f"DB load error: {e}")
                 await asyncio.sleep(30)
-        saver = asyncio.create_task(database.autosave(bot, TELEGRAM_DB_CHANNEL_ID, ADMIN_ID))
+        saver = asyncio.create_task(database.autosave(bot, ADMIN_ID))
         try:
             await bot.delete_webhook(drop_pending_updates=True)
             await dp.start_polling(bot, handle_signals=False)
@@ -38,7 +38,7 @@ def run_bot_in_background():
             print(f"Polling Error: {e}")
         finally:
             saver.cancel()
-            await database.flush(bot, TELEGRAM_DB_CHANNEL_ID)
+            await database.flush(bot)
 
     if not any(t.name == "BotThread" and t.is_alive() for t in threading.enumerate()):
         threading.Thread(target=lambda: asyncio.run(runner()), name="BotThread", daemon=True).start()
