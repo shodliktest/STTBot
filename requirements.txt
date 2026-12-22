@@ -4,6 +4,5 @@ openai-whisper>=20240930
 deep-translator>=1.11
 pytz>=2024.1
 torch>=2.2
-firebase-admin>=6.5
 
 pandas>=2.1

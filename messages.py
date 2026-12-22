@@ -69,5 +69,6 @@ VIEW_MODE_MSG = (
 FORMAT_MODE_MSG = (
     "💾 <b>Natijani qanday olishni tanlang:</b>\n\n"
     "📁 <b>TXT Fayl:</b> Barcha matn hujjat (.txt) ko'rinishida keladi.\n"
-    "💬 <b>Chat (Xabar):</b> Natija to'g'ridan-to'g'ri botga xabar bo'lib keladi."
+    "💬 <b>Chat (Xabar):</b> Natija to'g'ridan-to'g'ri botga xabar bo'lib keladi.\n"
+    "🌐 <b>HTML:</b> qidiruv, vaqt belgilari va tarjima bilan interaktiv sahifa."
 )

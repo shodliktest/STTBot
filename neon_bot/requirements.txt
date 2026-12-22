@@ -1,8 +1,0 @@
-aiogram==2.25.1
-streamlit
-firebase-admin
-groq
-openai-whisper
-torch
-torchaudio
-deep-translator
