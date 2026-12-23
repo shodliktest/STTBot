@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import gc
+import glob
 import hashlib
+import json
 import re
-from concurrent.futures import ThreadPoolExecutor
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
-import streamlit as st
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -16,7 +19,6 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-import whisper
 from deep_translator import GoogleTranslator
 
 import database
@@ -56,16 +58,54 @@ process_lock = asyncio.Lock()
 queue_order: list[int] = []            # navbatda turgan chat_id lar (birinchisi keyingi)
 queued_msgs: dict[int, types.Message] = {}
 JOB_TIMEOUT = 15 * 60                  # bitta audio uchun maksimal vaqt (sekund)
-# Whisper bitta thread'da ishlaydi: timeout bo'lsa ham ikkinchi model nusxasi parallel ishlamaydi.
-whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
 user_data: dict[int, dict[str, Any]] = {}
 
+# ---------------- RAM avto-tozalash ----------------
+CLEAN_INTERVAL = 60            # tozalovchi necha sekundda bir ishlaydi
+IDLE_SECONDS = 10 * 60         # shuncha vaqt audio bo'lmasa, baza keshi ham bo'shatiladi
+SESSION_TTL = 30 * 60          # format tanlanmay qolgan audio ma'lumoti saqlanadigan vaqt
+TEMP_PATTERN = "/tmp/stt_*"    # vaqtinchalik audio va natija fayllari
+WORKER = str(Path(__file__).with_name("whisper_worker.py"))
+_last_job = time.monotonic()
 
-@st.cache_resource(show_spinner=False)
-def load_whisper():
-    """Whisper faqat birinchi audio kelganda yuklanadi."""
-    print(f"Loading Whisper model: {WHISPER_MODEL}")
-    return whisper.load_model(WHISPER_MODEL)
+
+def free_memory() -> None:
+    """Keraksiz obyektlarni yig'adi va bo'shagan xotirani tizimga qaytaradi (Linux)."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def memory_mb() -> int:
+    try:
+        with open("/proc/self/status") as f:
+            return next(int(line.split()[1]) // 1024 for line in f if line.startswith("VmRSS:"))
+    except (OSError, StopIteration):
+        return 0
+
+
+async def cleanup_once() -> None:
+    now = time.monotonic()
+    for chat_id, session in list(user_data.items()):
+        if now - session.get("ts", now) > SESSION_TTL:
+            user_data.pop(chat_id, None)
+    if process_lock.locked() or queue_order:
+        return  # ish ketayotganda fayl va modelga tegilmaydi
+    delete_temp_files(*glob.glob(TEMP_PATTERN))  # uzilib qolgan ishlardan qolgan fayllar
+    if now - _last_job >= IDLE_SECONDS:
+        await database.release_cache()
+        free_memory()
+
+
+async def cleanup_loop() -> None:
+    while True:
+        try:
+            await cleanup_once()
+        except Exception as e:
+            print(f"Cleanup error: {e}")
+        await asyncio.sleep(CLEAN_INTERVAL)
 
 
 def get_file_hash(filepath: str) -> str:
@@ -218,6 +258,7 @@ async def handle_audio_file(m: types.Message):
     user_data[m.chat.id] = {
         "fid": file_id, "mid": m.message_id, "uname": u_tag,
         "tr_lang": None, "view": None, "audio_name": audio_name, "is_voice": bool(m.voice),
+        "ts": time.monotonic(),
         "mime": (m.audio.mime_type if m.audio else m.voice.mime_type) or ("audio/mpeg" if m.audio else "audio/ogg"),
     }
     await m.answer(AUDIO_RECEIVED_MSG, reply_markup=get_tr_kb(), parse_mode="HTML")
@@ -304,27 +345,29 @@ async def run_analysis(call: types.CallbackQuery):
             queue_order.remove(chat_id)
         queued_msgs.pop(chat_id, None)
         delete_temp_files(a_path, r_path)
-        user_data.pop(chat_id, None)
-        gc.collect()
+        if user_data.get(chat_id) is data:  # ish paytida yuborilgan yangi audio o'chmasin
+            user_data.pop(chat_id, None)
+        global _last_job
+        _last_job = time.monotonic()
+        free_memory()
+        print(f"Job done: chat {chat_id}, bot RAM {memory_mb()} MB")
         await _refresh_queue()
 
 
 async def _transcribe(a_path: str) -> list[dict]:
-    model = load_whisper()
-    result = None
+    """Whisper'ni alohida jarayonda ishga tushiradi. Timeout bo'lsa jarayon to'xtatiladi."""
+    out_path = f"{a_path}.json"
+    proc = await asyncio.create_subprocess_exec(sys.executable, WORKER, a_path, out_path, WHISPER_MODEL)
     try:
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(
-            whisper_executor, lambda: model.transcribe(a_path, fp16=False, word_timestamps=True))
-        return [
-            {"start": float(s.get("start", 0)), "end": float(s.get("end", 0)), "text": str(s.get("text", "")),
-             "words": [{"w": str(w.get("word", "")), "s": round(float(w.get("start", 0)), 2),
-                        "e": round(float(w.get("end", 0)), 2)} for w in s.get("words", [])]}
-            for s in result.get("segments", [])
-        ]
+        code = await proc.wait()
+        if code != 0:
+            raise RuntimeError(f"Whisper jarayoni {code} kodi bilan to'xtadi (-9 bo'lsa, xotira yetmagan)")
+        return json.loads(await asyncio.to_thread(Path(out_path).read_text, encoding="utf-8"))
     finally:
-        del result
-        gc.collect()
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        delete_temp_files(out_path)
 
 
 async def _archive_new(file_hash: str, segments: list[dict], data: dict, saved_media: dict | None, audio: bytes) -> dict:
