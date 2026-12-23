@@ -58,6 +58,7 @@ _manifest_ptr: dict = {}  # pin qilingan manifest: {"message_id", "file_id"}
 _users: dict[str, dict] = {}
 _shards: OrderedDict[str, dict] = OrderedDict()  # prefix -> {"prefix", "records": {hash: rec}}, LRU
 _dirty_shards: set[str] = set()
+_saving_shards: set[str] = set()  # hozir Telegram'ga yozilayotganlar: keshdan chiqarilmaydi
 _dirty_users = False
 _dirty_manifest = False
 _chat_id = 0
@@ -232,10 +233,21 @@ def _evict_shards(keep: str) -> None:
     """Keshdan eng kam ishlatilgan, o'zgarmagan shardlarni chiqaradi.
     O'zgargan shard va hozir yuklangan (`keep`) shard hech qachon chiqarilmaydi."""
     while len(_shards) > SHARD_CACHE_MAX:
-        victim = next((p for p in _shards if p != keep and p not in _dirty_shards), None)
+        victim = next((p for p in _shards
+                       if p != keep and p not in _dirty_shards and p not in _saving_shards), None)
         if victim is None:
             break
         del _shards[victim]
+
+
+async def release_cache() -> None:
+    """Bot bo'sh turganda saqlab bo'lingan shardlarni xotiradan chiqaradi."""
+    if not ready.is_set():
+        return
+    async with _flush_lock:
+        with _lock:
+            for prefix in [p for p in _shards if p not in _dirty_shards]:
+                del _shards[prefix]
 
 
 async def _shard(bot: Bot, prefix: str) -> dict:
@@ -271,6 +283,7 @@ async def flush(bot: Bot) -> None:
                 return
             shards = {p: copy.deepcopy(_shards[p]) for p in _dirty_shards}
             users = copy.deepcopy(_users) if _dirty_users else None
+            _saving_shards.update(shards)
             _dirty_shards = set()
             _dirty_users = False
             _dirty_manifest = False
@@ -283,9 +296,11 @@ async def flush(bot: Bot) -> None:
                 snapshot = copy.deepcopy(_manifest)
             await _write_manifest(bot, snapshot)
             with _lock:
+                _saving_shards.clear()
                 _evict_shards(keep="")  # saqlangach, endi o'zgarmagan shardlarni chiqarish mumkin
         except Exception:
             with _lock:
+                _saving_shards.clear()
                 _dirty_shards |= set(shards)
                 _dirty_users = _dirty_users or users is not None
                 _dirty_manifest = True

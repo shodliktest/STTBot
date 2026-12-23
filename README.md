@@ -61,3 +61,10 @@ Hosil bo'lgan `stt_import.json.gz` faylini botga admin akkauntidan yuboring. `se
 ## Deployment
 Streamlit'da root `main.py` — entry point. Bot shu jarayonda polling rejimida ishlaydi.
 Eslatma: Whisper va torch katta RAM talab qiladi. Community Cloud limiti past bo'lsa, `WHISPER_MODEL = "tiny"` yoki botni alohida servisga ajratish kerak.
+
+## RAM va avto-tozalash
+
+- Whisper har bir audio uchun alohida jarayonda (`whisper_worker.py`) ishlaydi. Jarayon yopilgach, torch va model xotirasi tizimga qaytadi. Model diskdan har safar qayta yuklanadi.
+- Har bir ishdan keyin vaqtinchalik fayllar o'chiriladi.
+- Format tanlanmay qolgan audio ma'lumoti 30 daqiqadan keyin o'chiriladi.
+- 10 daqiqa audio bo'lmasa, saqlab bo'lingan baza keshi bo'shatiladi.
