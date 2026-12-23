@@ -68,3 +68,13 @@ Eslatma: Whisper va torch katta RAM talab qiladi. Community Cloud limiti past bo
 - Har bir ishdan keyin vaqtinchalik fayllar o'chiriladi.
 - Format tanlanmay qolgan audio ma'lumoti 30 daqiqadan keyin o'chiriladi.
 - 10 daqiqa audio bo'lmasa, saqlab bo'lingan baza keshi bo'shatiladi.
+
+## Ishlash tartibi
+
+1. Audio kelgach, bot avval uni matnga aylantiradi (navbat bilan) va tilini aniqlaydi.
+2. Tarjima tili so'raladi: audio tilining o'zi ro'yxatda chiqmaydi (uz, ru, en, ar).
+3. Ko'rinish va format tanlanadi: PDF, chat yoki HTML (audio + karaoke).
+
+Interfeys tili (o'zbek, rus, ingliz) menyudagi "⚙️ Til" tugmasi yoki `/lang` bilan almashtiriladi.
+PDF `pdf_export.py` da yasaladi (fpdf2), shriftlar `fonts/` ichida (DejaVu). Xitoy/yapon yozuvlari qo'llab-quvvatlanmaydi.
+

@@ -19,7 +19,7 @@ def main(audio_path: str, out_path: str, model_name: str) -> None:
         for s in result.get("segments", [])
     ]
     with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(segments, f, ensure_ascii=False)
+        json.dump({"language": result.get("language"), "segments": segments}, f, ensure_ascii=False)
 
 
 if __name__ == "__main__":

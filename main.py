@@ -30,7 +30,7 @@ if problems:
     st.error("Streamlit Secrets to'liq emas (Manage app → Settings → Secrets):\n\n- " + "\n- ".join(problems))
     st.stop()
 
-from bot_handlers import dp, bot, cleanup_loop
+from bot_handlers import dp, bot, cleanup_loop, reset_runtime
 import database
 from config import ADMIN_ID, TELEGRAM_DB_CHANNEL_ID
 from database import get_stats, get_user_count, get_users_page, get_daily_user_growth, increment_page_view
@@ -45,8 +45,14 @@ div[data-testid="stMetricValue"] { color: #ffffff !important; }
 </style>
 """, unsafe_allow_html=True)
 
+@st.cache_resource(show_spinner=False)
+def bot_start_lock():
+    return threading.Lock()
+
+
 def run_bot_in_background():
     async def runner():
+        reset_runtime()  # asyncio obyektlari shu thread'ning loop'iga tegishli bo'lsin
         # Baza o'qilmaguncha bot ishga tushmaydi (ma'lumot yo'qolmasligi uchun).
         while True:
             try:
@@ -66,9 +72,12 @@ def run_bot_in_background():
             saver.cancel()
             cleaner.cancel()
             await database.flush(bot)
+            await bot.session.close()  # keyingi ishga tushishda yangi sessiya ochiladi
 
-    if not any(t.name == "BotThread" and t.is_alive() for t in threading.enumerate()):
-        threading.Thread(target=lambda: asyncio.run(runner()), name="BotThread", daemon=True).start()
+    # Ikki sahifa bir vaqtda ochilsa ham bot faqat bitta thread'da ishga tushishi shart.
+    with bot_start_lock():
+        if not any(t.name == "BotThread" and t.is_alive() for t in threading.enumerate()):
+            threading.Thread(target=lambda: asyncio.run(runner()), name="BotThread", daemon=True).start()
 
 
 run_bot_in_background()

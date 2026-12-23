@@ -356,6 +356,21 @@ def update_user(user, added_audio: bool = False) -> bool:
     return is_new
 
 
+def get_lang(user_id: Any) -> str:
+    with _lock:
+        return _users.get(str(user_id), {}).get("lang") or "uz"
+
+
+def set_lang(user_id: Any, lang: str) -> None:
+    global _dirty_users
+    _require()
+    with _lock:
+        rec = _users.get(str(user_id))
+        if rec is not None:
+            rec["lang"] = lang
+            _dirty_users = True
+
+
 def record_transcript(user_id: Any) -> None:
     """Foydalanuvchiga transkript yetkazilganda chaqiriladi."""
     global _dirty_users

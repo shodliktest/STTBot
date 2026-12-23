@@ -11,8 +11,43 @@ import json
 import re
 from datetime import datetime
 
-_TOKEN = re.compile(r"__(TITLE|META|TR_BTN|CSS|JS|DATA|SEGMENTS|PLAYER|BODY_CLASS)__")
+_TOKEN = re.compile(r"__(TITLE|META|TR_BTN|CSS|JS|DATA|SEGMENTS|PLAYER|BODY_CLASS|LANG|L_[a-z_]+?)__")
 HTML_VERSION = 2  # arxivdagi eski HTML (audiosiz) qayta ishlatilmasligi uchun
+
+
+# Sahifadagi yozuvlar: (o'zbek, rus, ingliz)
+_UI = {
+    "sections": ("bo'lim", "фрагм.", "parts"),
+    "search": ("Matndan qidirish ( / )", "Поиск по тексту ( / )", "Search the text ( / )"),
+    "prev": ("Oldingi natija", "Предыдущий результат", "Previous result"),
+    "next": ("Keyingi natija", "Следующий результат", "Next result"),
+    "time": ("Vaqt", "Время", "Time"),
+    "translation": ("Tarjima", "Перевод", "Translation"),
+    "smaller": ("Shriftni kichraytirish", "Уменьшить шрифт", "Smaller text"),
+    "larger": ("Shriftni kattalashtirish", "Увеличить шрифт", "Larger text"),
+    "theme": ("Mavzuni almashtirish", "Сменить тему", "Switch theme"),
+    "copy": ("Nusxa", "Копировать", "Copy"),
+    "top": ("Yuqoriga", "Наверх", "Top"),
+    "seek": ("Audio joyi", "Позиция аудио", "Audio position"),
+    "back": ("5 soniya orqaga", "На 5 секунд назад", "Back 5 seconds"),
+    "fwd": ("5 soniya oldinga", "На 5 секунд вперёд", "Forward 5 seconds"),
+    "play": ("Ijro etish", "Воспроизвести", "Play"),
+    "pause": ("Pauza", "Пауза", "Pause"),
+    "rate": ("Tezlik", "Скорость", "Speed"),
+    "follow": ("Matnni avtomatik surish", "Автопрокрутка текста", "Auto-scroll the text"),
+    "audio_error": ("Bu brauzer audioni ijro eta olmadi. Faylni Chrome'da oching.",
+                    "Браузер не смог воспроизвести аудио. Откройте файл в Chrome.",
+                    "This browser could not play the audio. Open the file in Chrome."),
+    "none": ("Topilmadi", "Не найдено", "Not found"),
+    "copy_fail": ("Nusxalab bo'lmadi", "Не удалось скопировать", "Could not copy"),
+    "copied": ("Matn nusxalandi ✅", "Текст скопирован ✅", "Text copied ✅"),
+    "copied_part": ("Bo'lim nusxalandi ✅", "Фрагмент скопирован ✅", "Part copied ✅"),
+}
+
+
+def ui_labels(lang: str) -> dict[str, str]:
+    index = {"uz": 0, "ru": 1, "en": 2}.get(lang, 0)
+    return {key: values[index] for key, values in _UI.items()}
 
 
 def stamp(seconds: float) -> str:
@@ -60,10 +95,11 @@ def _words_html(words: list[dict]) -> tuple[str, str]:
     return "".join(parts), "".join(plain)
 
 
-def _player_html(audio: bytes, mime: str) -> str:
+def _player_html(audio: bytes, mime: str, labels: dict[str, str]) -> str:
     mime = mime if re.fullmatch(r"audio/[\w.+-]+", mime or "") else "audio/mpeg"
     encoded = base64.b64encode(audio).decode("ascii")
-    return _PLAYER.replace("__AUDIO__", f'<script id="stt-audio" type="application/octet-stream" data-mime="{mime}">{encoded}</script>')
+    player = re.sub(r"__L_([a-z_]+?)__", lambda m: html.escape(labels[m.group(1)], quote=True), _PLAYER)
+    return player.replace("__AUDIO__", f'<script id="stt-audio" type="application/octet-stream" data-mime="{mime}">{encoded}</script>')
 
 
 def build_txt(segments, view: str = "split") -> str:
@@ -92,13 +128,14 @@ def _safe_filename(title: str) -> str:
 
 
 def build_html(segments, title: str, *, source: str = "", created: str | None = None,
-               audio: bytes | None = None, mime: str = "audio/mpeg") -> str:
+               audio: bytes | None = None, mime: str = "audio/mpeg", lang: str = "uz") -> str:
+    labels = ui_labels(lang)
     rows = clean_segments(segments)
     has_tr = any(r["tr"] for r in rows)
     duration = stamp(max((r["start"] for r in rows), default=0))
     created = created or datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    pills = [f"⏱ {duration}", f"📝 {len(rows)} bo'lim", f"📅 {created}"]
+    pills = [f"⏱ {duration}", f"📝 {len(rows)} {labels['sections']}", f"📅 {created}"]
     if source:
         pills.append(f"🎧 {source}")
     meta = "".join(f'<span class="pill">{html.escape(p)}</span>' for p in pills)
@@ -113,18 +150,18 @@ def build_html(segments, title: str, *, source: str = "", created: str | None = 
         raw = html.escape(plain_text, quote=True)
         tr = ""
         if row["tr"]:
-            tr = f'<p class="tr" data-raw="{html.escape(row["tr"], quote=True)}">{html.escape(row["tr"])}</p>'
+            tr = f'<p class="tr" dir="auto" data-raw="{html.escape(row["tr"], quote=True)}">{html.escape(row["tr"])}</p>'
         items.append(
             f'<article class="seg" data-i="{i}" data-s="{row["start"]:.2f}">'
             f'<button class="ts" type="button" aria-label="{label}">{label}</button>'
-            f'<div class="body"><p class="orig" data-raw="{raw}">{body}</p>{tr}</div>'
+            f'<div class="body"><p class="orig" dir="auto" data-raw="{raw}">{body}</p>{tr}</div>'
             f'</article>'
         )
 
-    tr_btn = ('<button class="btn" id="toggleTr" type="button" aria-pressed="true">🇺🇿 Tarjima</button>'
+    tr_btn = (f'<button class="btn" id="toggleTr" type="button" aria-pressed="true">🌍 {labels["translation"]}</button>'
               if has_tr else "")
     plain = build_txt(rows, "split")
-    data = {"title": title, "filename": f"{_safe_filename(title)}.txt", "plain": plain}
+    data = {"title": title, "filename": f"{_safe_filename(title)}.txt", "plain": plain, "t": labels}
 
     values = {
         "TITLE": html.escape(title),
@@ -134,14 +171,16 @@ def build_html(segments, title: str, *, source: str = "", created: str | None = 
         "JS": _JS,
         "DATA": _safe_json(data),
         "SEGMENTS": "\n".join(items),
-        "PLAYER": _player_html(audio, mime) if audio else "",
+        "PLAYER": _player_html(audio, mime, labels) if audio else "",
+        "LANG": lang if lang in ("uz", "ru", "en") else "uz",
+        **{f"L_{key}": html.escape(value, quote=True) for key, value in labels.items()},
         "BODY_CLASS": "has-audio" if audio else "",
     }
     return _TOKEN.sub(lambda m: values[m.group(1)], _TEMPLATE)
 
 
 _TEMPLATE = """<!doctype html>
-<html lang="uz">
+<html lang="__LANG__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -156,20 +195,20 @@ _TEMPLATE = """<!doctype html>
   <div class="meta">__META__</div>
 </header>
 <div class="toolbar"><div class="toolbar-inner">
-  <input type="search" id="q" placeholder="Matndan qidirish ( / )" aria-label="Matndan qidirish" autocomplete="off">
+  <input type="search" id="q" placeholder="__L_search__" aria-label="__L_search__" autocomplete="off">
   <span class="count" id="count" aria-live="polite"></span>
-  <button class="btn" id="prev" type="button" aria-label="Oldingi natija">↑</button>
-  <button class="btn" id="next" type="button" aria-label="Keyingi natija">↓</button>
-  <button class="btn" id="toggleTs" type="button" aria-pressed="true">⏱ Vaqt</button>
+  <button class="btn" id="prev" type="button" aria-label="__L_prev__">↑</button>
+  <button class="btn" id="next" type="button" aria-label="__L_next__">↓</button>
+  <button class="btn" id="toggleTs" type="button" aria-pressed="true">⏱ __L_time__</button>
   __TR_BTN__
-  <button class="btn" id="fsDown" type="button" aria-label="Shriftni kichraytirish">A−</button>
-  <button class="btn" id="fsUp" type="button" aria-label="Shriftni kattalashtirish">A+</button>
-  <button class="btn" id="theme" type="button" aria-label="Mavzuni almashtirish">🌓</button>
-  <button class="btn" id="copy" type="button">📋 Nusxa</button>
+  <button class="btn" id="fsDown" type="button" aria-label="__L_smaller__">A−</button>
+  <button class="btn" id="fsUp" type="button" aria-label="__L_larger__">A+</button>
+  <button class="btn" id="theme" type="button" aria-label="__L_theme__">🌓</button>
+  <button class="btn" id="copy" type="button">📋 __L_copy__</button>
   <button class="btn" id="dl" type="button">⬇️ TXT</button>
 </div></div>
 <main id="list">__SEGMENTS__</main>
-<button class="btn toTop" id="top" type="button">↑ Yuqoriga</button>
+<button class="btn toTop" id="top" type="button">↑ __L_top__</button>
 <div id="toast" role="status" aria-live="polite"></div>
 __PLAYER__
 <script id="stt-data" type="application/json">__DATA__</script>
@@ -180,20 +219,20 @@ __PLAYER__
 
 _PLAYER = """<div class="player" id="player">
   <div class="player-in">
-    <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Audio joyi">
+    <input type="range" id="seek" min="0" max="1000" value="0" aria-label="__L_seek__">
     <div class="player-row">
       <span class="time" id="curTime">00:00</span>
-      <button class="btn" id="back" type="button" aria-label="5 soniya orqaga">−5s</button>
-      <button class="btn play" id="play" type="button" aria-label="Ijro etish">▶</button>
-      <button class="btn" id="fwd" type="button" aria-label="5 soniya oldinga">+5s</button>
-      <select class="btn" id="rate" aria-label="Tezlik">
+      <button class="btn" id="back" type="button" aria-label="__L_back__">−5s</button>
+      <button class="btn play" id="play" type="button" aria-label="__L_play__">▶</button>
+      <button class="btn" id="fwd" type="button" aria-label="__L_fwd__">+5s</button>
+      <select class="btn" id="rate" aria-label="__L_rate__">
         <option value="0.75">0.75×</option><option value="1" selected>1×</option>
         <option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option>
       </select>
-      <button class="btn" id="follow" type="button" aria-pressed="true" aria-label="Matnni avtomatik surish">📍</button>
+      <button class="btn" id="follow" type="button" aria-pressed="true" aria-label="__L_follow__">📍</button>
       <span class="time" id="durTime">--:--</span>
     </div>
-    <div class="player-error" id="audioError" hidden>Bu brauzer audioni ijro eta olmadi. Faylni Chrome'da oching.</div>
+    <div class="player-error" id="audioError" hidden>__L_audio_error__</div>
   </div>
 </div>
 <audio id="audio" preload="metadata"></audio>
@@ -316,7 +355,7 @@ _JS = r"""
       var ok = false;
       try { ok = document.execCommand("copy"); } catch (e) {}
       document.body.removeChild(ta);
-      say(ok ? okMsg : "Nusxalab bo'lmadi");
+      say(ok ? okMsg : DATA.t.copy_fail);
     }
     if (navigator.clipboard && window.isSecureContext) {
       navigator.clipboard.writeText(text).then(function () { say(okMsg); }, fallback);
@@ -386,8 +425,8 @@ _JS = r"""
       highlight(el, term);
       if (term && hit) matches.push(el);
     });
-    if (!term) { counter.textContent = segs.length + " ta bo'lim"; return; }
-    if (!matches.length) { counter.textContent = "Topilmadi"; return; }
+    if (!term) { counter.textContent = segs.length + " " + DATA.t.sections; return; }
+    if (!matches.length) { counter.textContent = DATA.t.none; return; }
     go(1);
   }
 
@@ -445,7 +484,7 @@ _JS = r"""
     applyTheme(dark ? "light" : "dark");
   };
 
-  document.getElementById("copy").onclick = function () { copyText(DATA.plain, "Matn nusxalandi ✅"); };
+  document.getElementById("copy").onclick = function () { copyText(DATA.plain, DATA.t.copied); };
   document.getElementById("dl").onclick = function () {
     var blob = new Blob([DATA.plain], { type: "text/plain;charset=utf-8" });
     var url = URL.createObjectURL(blob);
@@ -469,7 +508,7 @@ _JS = r"""
     }
     if (btn) {
       var raw = seg.querySelector(".orig").getAttribute("data-raw") || "";
-      copyText("[" + btn.textContent + "] " + raw, "Bo'lim nusxalandi ✅");
+      copyText("[" + btn.textContent + "] " + raw, DATA.t.copied_part);
       return;
     }
     segs.forEach(function (s) { s.classList.remove("focus"); });
@@ -556,11 +595,11 @@ _JS = r"""
     seekTo = function (t) { jump(t); play(); };
 
     audio.addEventListener("play", function () {
-      playBtn.textContent = "⏸"; playBtn.setAttribute("aria-label", "Pauza");
+      playBtn.textContent = "⏸"; playBtn.setAttribute("aria-label", DATA.t.pause);
       cancelAnimationFrame(frame); loop();
     });
     audio.addEventListener("pause", function () {
-      playBtn.textContent = "▶"; playBtn.setAttribute("aria-label", "Ijro etish");
+      playBtn.textContent = "▶"; playBtn.setAttribute("aria-label", DATA.t.play);
       cancelAnimationFrame(frame); sync();
     });
     audio.addEventListener("loadedmetadata", function () { if (duration()) durEl.textContent = fmt(duration()); });
@@ -596,7 +635,7 @@ _JS = r"""
   }
   window.addEventListener("scroll", onScroll, { passive: true });
   topBtn.onclick = function () { window.scrollTo({ top: 0, behavior: "smooth" }); };
-  counter.textContent = segs.length + " ta bo'lim";
+  counter.textContent = segs.length + " " + DATA.t.sections;
   onScroll();
 })();
 """

@@ -1,39 +1,43 @@
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from config import ADMIN_ID
+from messages import FLAGS, LANG_BUTTONS, t, translation_choices
 
-def get_main_menu(uid):
+def get_main_menu(uid, lang="uz"):
     kb = ReplyKeyboardBuilder()
-    kb.button(text="🎧 Tahlil boshlash")
-    kb.button(text="🌐 Saytga kirish")
-    kb.button(text="👨‍💻 Bog'lanish")
-    kb.button(text="ℹ️ Yordam")
-    if uid == ADMIN_ID: 
+    for key in ("menu_start", "menu_site", "menu_contact", "menu_help", "menu_lang"):
+        kb.button(text=t(lang, key))
+    if uid == ADMIN_ID:
         kb.button(text="🔑 Admin Panel")
     kb.adjust(2)
     return kb.as_markup(resize_keyboard=True)
 
-def get_tr_kb():
+def get_lang_kb():
     kb = InlineKeyboardBuilder()
-    kb.button(text="❌ Tarjima kerak emas (Faqat Original)", callback_data="tr_orig")
-    kb.button(text="🇺🇿 O'zbekchaga (Original + Tarjima)", callback_data="tr_uz")
-    kb.button(text="🇺🇿 Faqat O'zbekcha (Originalsiz)", callback_data="tr_uz_only")
-    kb.button(text="🇷🇺 Ruscha tarjima", callback_data="tr_ru")
-    kb.button(text="🇬🇧 Inglizcha tarjima", callback_data="tr_en")
+    for code, label in LANG_BUTTONS.items():
+        kb.button(text=label, callback_data=f"lang:{code}")
     kb.adjust(1)
     return kb.as_markup()
 
-def get_split_kb():
+# callback_data: <tur>:<audio xabari ID>:<qiymat> — har bir audio o'z tugmalariga ega
+def get_tr_kb(lang, mid, source):
     kb = InlineKeyboardBuilder()
-    kb.button(text="⏱ Time Split (Vaqtlar bilan)", callback_data="v_split")
-    kb.button(text="📖 Full Context (Yaxlit matn)", callback_data="v_full")
+    kb.button(text=t(lang, "tr_none"), callback_data=f"tr:{mid}:orig")
+    for code in translation_choices(source):
+        kb.button(text=f"{FLAGS[code]} {t(lang, 'l_' + code)}", callback_data=f"tr:{mid}:{code}")
     kb.adjust(1)
     return kb.as_markup()
 
-def get_format_kb():
+def get_split_kb(lang, mid):
     kb = InlineKeyboardBuilder()
-    kb.button(text="📁 TXT Fayl (Hujjat)", callback_data="f_txt")
-    kb.button(text="💬 Chat (Xabar)", callback_data="f_chat")
-    kb.button(text="🌐 HTML (audio + karaoke)", callback_data="f_html")
+    kb.button(text=t(lang, "view_split"), callback_data=f"v:{mid}:split")
+    kb.button(text=t(lang, "view_full"), callback_data=f"v:{mid}:full")
+    kb.adjust(1)
+    return kb.as_markup()
+
+def get_format_kb(lang, mid):
+    kb = InlineKeyboardBuilder()
+    for fmt in ("pdf", "chat", "html"):
+        kb.button(text=t(lang, "fmt_" + fmt), callback_data=f"f:{mid}:{fmt}")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -55,9 +59,9 @@ def get_list_format_kb():
     kb.adjust(2)
     return kb.as_markup()
 
-def get_contact_kb():
+def get_contact_kb(lang="uz"):
     kb = InlineKeyboardBuilder()
-    kb.button(text="✍️ Adminga xabar yozish", callback_data="msg_to_admin")
+    kb.button(text=t(lang, "contact_btn"), callback_data="msg_to_admin")
     return kb.as_markup()
 
 # --- YANGI: TRANSKRIPTLAR UCHUN PAGINATION (VARAKLASH) ---
@@ -94,7 +98,7 @@ def get_transcripts_pagination_kb(user_id, current_page, total_pages, page_items
 def get_transcript_format_kb(doc_id):
     kb = InlineKeyboardBuilder()
     kb.button(text="💬 Chatda o'qish", callback_data=f"ts_fmt_chat_{doc_id}")
-    kb.button(text="📁 TXT Faylida olish", callback_data=f"ts_fmt_txt_{doc_id}")
+    kb.button(text="📕 PDF olish", callback_data=f"ts_fmt_pdf_{doc_id}")
     kb.button(text="🌐 HTML sahifa", callback_data=f"ts_fmt_html_{doc_id}")
     kb.adjust(2, 1)
     return kb.as_markup()
