@@ -21,8 +21,8 @@ def delete_temp_files(*file_paths):
         if path and os.path.exists(path):
             try:
                 os.remove(path)
-            except:
-                pass
+            except OSError as e:
+                print(f"Vaqtinchalik fayl o'chmadi {path}: {e}")
 
 def format_time_stamp(seconds):
     """Sekundlarni [MM:SS] formatiga o'tkazish"""

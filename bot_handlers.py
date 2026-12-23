@@ -22,6 +22,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from deep_translator import GoogleTranslator
 
 import database
+import user_list
 from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID
 from html_export import HTML_VERSION, build_html, build_txt, clean_segments, stamp
 from telegram_storage import TelegramStorage
@@ -224,6 +225,32 @@ async def import_backup_handler(m: types.Message):
         users, records = await database.import_backup(bot, data)
         await database.flush(bot)
         await m.answer(f"✅ Import tugadi.\nYangi userlar: {users}\nYangi audio yozuvlar: {records}")
+    except Exception as e:
+        await m.answer(f"❌ Import xatosi: {e}")
+
+
+def _is_user_list_file(m: types.Message) -> bool:
+    name = m.document.file_name if m.document else None
+    return bool(name and name.lower().endswith(".txt"))
+
+
+@dp.message(F.chat.id == ADMIN_ID, _is_user_list_file)
+async def import_user_list_handler(m: types.Message):
+    """Admin 'Foydalanuvchilar ro'yxati' matnini .txt hujjat qilib yuborsa, userlarni bazaga qo'shadi."""
+    try:
+        raw = await storage.download_file_id(m.document.file_id)
+        text = raw.decode("utf-8", errors="replace")
+        if not user_list.is_user_list(text):
+            await m.answer("❌ Bu foydalanuvchilar ro'yxati emas.")
+            return
+        data, skipped = user_list.parse_user_list(text)
+        new_users, _ = await database.import_backup(bot, data)
+        await database.flush(bot)
+        await m.answer(
+            f"✅ Ro'yxat import qilindi.\n"
+            f"Ro'yxatda: {len(data['users'])} ta user\n"
+            f"Yangi qo'shildi: {new_users} ta\n"
+            f"O'qib bo'lmagan qator: {skipped} ta")
     except Exception as e:
         await m.answer(f"❌ Import xatosi: {e}")
 
