@@ -5,6 +5,7 @@ import gc
 import hashlib
 import re
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
@@ -20,7 +21,7 @@ from deep_translator import GoogleTranslator
 
 import database
 from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID
-from html_export import build_html, build_txt, clean_segments, stamp
+from html_export import HTML_VERSION, build_html, build_txt, clean_segments, stamp
 from telegram_storage import TelegramStorage
 from utils import get_uz_time, clean_text, delete_temp_files, split_html_text
 from keyboards import (
@@ -93,6 +94,7 @@ async def build_segments(segments: list[dict], tr_lang: str) -> list[dict]:
             translated = ""
         if tr_lang == "uz_only" and translated:
             row["text"] = translated
+            row["words"] = []  # so'z vaqtlari asl matnga tegishli
         else:
             row["tr"] = translated
     return rows
@@ -216,6 +218,7 @@ async def handle_audio_file(m: types.Message):
     user_data[m.chat.id] = {
         "fid": file_id, "mid": m.message_id, "uname": u_tag,
         "tr_lang": None, "view": None, "audio_name": audio_name, "is_voice": bool(m.voice),
+        "mime": (m.audio.mime_type if m.audio else m.voice.mime_type) or ("audio/mpeg" if m.audio else "audio/ogg"),
     }
     await m.answer(AUDIO_RECEIVED_MSG, reply_markup=get_tr_kb(), parse_mode="HTML")
 
@@ -311,9 +314,12 @@ async def _transcribe(a_path: str) -> list[dict]:
     result = None
     try:
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(whisper_executor, lambda: model.transcribe(a_path, fp16=False))
+        result = await loop.run_in_executor(
+            whisper_executor, lambda: model.transcribe(a_path, fp16=False, word_timestamps=True))
         return [
-            {"start": float(s.get("start", 0)), "end": float(s.get("end", 0)), "text": str(s.get("text", ""))}
+            {"start": float(s.get("start", 0)), "end": float(s.get("end", 0)), "text": str(s.get("text", "")),
+             "words": [{"w": str(w.get("word", "")), "s": round(float(w.get("start", 0)), 2),
+                        "e": round(float(w.get("end", 0)), 2)} for w in s.get("words", [])]}
             for s in result.get("segments", [])
         ]
     finally:
@@ -321,7 +327,7 @@ async def _transcribe(a_path: str) -> list[dict]:
         gc.collect()
 
 
-async def _archive_new(file_hash: str, segments: list[dict], data: dict, chat_id: int, saved_media: dict | None) -> dict:
+async def _archive_new(file_hash: str, segments: list[dict], data: dict, saved_media: dict | None, audio: bytes) -> dict:
     """Yangi audio uchun arxiv: audio, transkript JSON, TXT va HTML. Yozuv maydonlarini qaytaradi."""
     rows = clean_segments(segments)
     name = data.get("audio_name", "Audio")
@@ -329,7 +335,8 @@ async def _archive_new(file_hash: str, segments: list[dict], data: dict, chat_id
     created = get_uz_time()
     txt_msg = await storage.save_document(build_txt(rows, "split").encode("utf-8"), f"{base}.txt", "STT TXT")
     html_msg = await storage.save_document(
-        build_html(rows, name, source="SHodlik AI STT", created=created).encode("utf-8"),
+        build_html(rows, name, source="SHodlik AI STT", created=created,
+                   audio=audio, mime=data["mime"]).encode("utf-8"),
         f"{base}.html", "STT HTML")
     json_msg = await storage.save_json(
         {"schema_version": 1, "file_hash": file_hash, "audio_name": name, "created_at": created, "segments": rows},
@@ -343,6 +350,8 @@ async def _archive_new(file_hash: str, segments: list[dict], data: dict, chat_id
         "transcript_file_id": json_msg.document.file_id,
         "txt_file_id": txt_msg.document.file_id,
         "html_file_id": html_msg.document.file_id,
+        "html_version": HTML_VERSION,
+        "mime": data["mime"],
         "segments_count": len(rows),
         "created_at": created,
         "source_file_id": data["fid"],
@@ -395,7 +404,8 @@ async def _process_audio(chat_id: int, data: dict, fmt: str, wait_msg: types.Mes
             raise RuntimeError("Audio ichidan nutq topilmadi.")
 
         await progress(60, "Transkript arxivlanmoqda...")
-        archive = await _archive_new(file_hash, segments, data, chat_id, saved_media)
+        audio = await asyncio.to_thread(Path(a_path).read_bytes)
+        archive = await _archive_new(file_hash, segments, data, saved_media, audio)
         await database.save_audio(bot, file_hash, archive, user_id=chat_id)
 
     await progress(75, "Tarjima va natija tayyorlanmoqda...")
@@ -415,11 +425,13 @@ async def _process_audio(chat_id: int, data: dict, fmt: str, wait_msg: types.Mes
             raw = build_txt(rows, data["view"]).encode("utf-8")
             await _send_bytes(chat_id, data["mid"], raw, f"{name}.txt", pechat_html)
     elif fmt == "html":
-        if original and archive.get("html_file_id"):
+        if original and archive.get("html_file_id") and archive.get("html_version") == HTML_VERSION:
             await bot.send_document(chat_id=chat_id, document=archive["html_file_id"], caption=pechat_html,
                                     reply_to_message_id=data["mid"], parse_mode="HTML")
         else:
-            html_doc = build_html(rows, name, source="SHodlik AI STT", created=now).encode("utf-8")
+            audio = await asyncio.to_thread(Path(a_path).read_bytes)
+            html_doc = build_html(rows, name, source="SHodlik AI STT", created=now,
+                                  audio=audio, mime=data["mime"]).encode("utf-8")
             await _send_bytes(chat_id, data["mid"], html_doc, f"{name}.html", pechat_html)
     else:
         full_html = chat_html_parts(rows, data["view"]) + pechat_html
@@ -602,7 +614,8 @@ async def ts_select_handler(call: types.CallbackQuery):
 async def _send_archived(chat_id: int, record: dict, fmt: str):
     """Arxivdagi tayyor fayl bo'lsa, shuni yuboradi; bo'lmasa transkript JSON'dan hosil qiladi."""
     file_key = {"txt": "txt_file_id", "html": "html_file_id"}.get(fmt)
-    if file_key and record.get(file_key):
+    stale_html = fmt == "html" and record.get("html_version") != HTML_VERSION
+    if file_key and record.get(file_key) and not stale_html:
         await bot.send_document(chat_id, record[file_key], caption=f"📂 {clean_text(record.get('audio_name', ''))}")
         return
     payload = await storage.load_json(record["transcript_file_id"])
@@ -612,7 +625,14 @@ async def _send_archived(chat_id: int, record: dict, fmt: str):
         await bot.send_document(chat_id, BufferedInputFile(build_txt(rows).encode("utf-8"), filename=f"{name}.txt"),
                                 caption="📂 So'ralgan tahlil")
     elif fmt == "html":
-        raw = build_html(rows, name, source="SHodlik AI STT", created=record.get("created_at")).encode("utf-8")
+        audio = None
+        if record.get("audio_file_id"):
+            try:
+                audio = await storage.download_file_id(record["audio_file_id"])
+            except Exception as e:
+                print(f"Archive audio read failed: {e}")
+        raw = build_html(rows, name, source="SHodlik AI STT", created=record.get("created_at"),
+                         audio=audio, mime=record.get("mime", "audio/mpeg")).encode("utf-8")
         await bot.send_document(chat_id, BufferedInputFile(raw, filename=f"{name}.html"), caption="📂 So'ralgan tahlil")
     else:
         for chunk in split_html_text(chat_html_parts(rows, "split")):

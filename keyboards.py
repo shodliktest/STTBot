@@ -33,7 +33,7 @@ def get_format_kb():
     kb = InlineKeyboardBuilder()
     kb.button(text="📁 TXT Fayl (Hujjat)", callback_data="f_txt")
     kb.button(text="💬 Chat (Xabar)", callback_data="f_chat")
-    kb.button(text="🌐 HTML (interaktiv sahifa)", callback_data="f_html")
+    kb.button(text="🌐 HTML (audio + karaoke)", callback_data="f_html")
     kb.adjust(1)
     return kb.as_markup()
 

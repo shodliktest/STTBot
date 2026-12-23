@@ -14,7 +14,7 @@ Firebase ishlatilmaydi. Hamma ma'lumot Telegram kanallarida saqlanadi.
 **2. Arxiv kanali (maxfiy)** — har bir audio uchun:
 - asl audio (`audio` yoki `voice`),
 - `stt_<hash>.txt` — transkript matni (vaqt belgilari bilan),
-- `stt_<hash>.html` — interaktiv sahifa,
+- `stt_<hash>.html` — interaktiv sahifa: audio ichiga joylangan pleer va so'zma-so'z karaoke (server kerak emas; fayl audiodan ~35% katta),
 - `stt_<hash>.json` — bo'laklar (`segments`). Qayta render qilish va tarjima uchun manba.
 
 Tarjima keshlanmaydi: arxivda faqat asl transkript saqlanadi, tarjima har so'rovda hisoblanadi.

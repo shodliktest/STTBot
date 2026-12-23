@@ -1,15 +1,18 @@
 """Transkriptni TXT va interaktiv HTML ko'rinishida tayyorlash.
 
-HTML sahifa bitta fayl: CSS, JS va ma'lumot ichiga o'rnatilgan, tashqi kutubxona kerak emas.
+HTML sahifa bitta fayl: CSS, JS, ma'lumot va (berilsa) audio ichiga o'rnatilgan.
+Audio bo'lsa, pleer va so'zma-so'z karaoke subtitr ishlaydi. Internet va server kerak emas.
 """
 from __future__ import annotations
 
+import base64
 import html
 import json
 import re
 from datetime import datetime
 
-_TOKEN = re.compile(r"__(TITLE|META|TR_BTN|CSS|JS|DATA|SEGMENTS)__")
+_TOKEN = re.compile(r"__(TITLE|META|TR_BTN|CSS|JS|DATA|SEGMENTS|PLAYER|BODY_CLASS)__")
+HTML_VERSION = 2  # arxivdagi eski HTML (audiosiz) qayta ishlatilmasligi uchun
 
 
 def stamp(seconds: float) -> str:
@@ -27,12 +30,40 @@ def clean_segments(segments) -> list[dict]:
         text = str(seg.get("text", "")).strip()
         if not text:
             continue
+        start = float(seg.get("start", 0) or 0)
+        words = []
+        for w in seg.get("words") or []:
+            token = str(w.get("w", w.get("word", "")))
+            if not token.strip():
+                continue
+            s = float(w.get("s", w.get("start", start)) or 0)
+            e = float(w.get("e", w.get("end", s)) or s)
+            words.append({"w": token, "s": round(s, 2), "e": round(e, 2)})
         rows.append({
-            "start": float(seg.get("start", 0) or 0),
+            "start": start,
+            "end": float(seg.get("end", start) or start),
             "text": text,
             "tr": str(seg.get("tr") or "").strip(),
+            "words": words,
         })
     return rows
+
+
+def _words_html(words: list[dict]) -> tuple[str, str]:
+    """(span'li HTML, oddiy matn). So'z oldidagi bo'shliq span'dan tashqarida qoladi."""
+    parts, plain = [], []
+    for i, word in enumerate(words):
+        token = word["w"].strip()
+        lead = " " if i and word["w"][:1].isspace() else ""
+        parts.append(f'{lead}<span class="w" data-s="{word["s"]:.2f}" data-e="{word["e"]:.2f}">{html.escape(token)}</span>')
+        plain.append(lead + token)
+    return "".join(parts), "".join(plain)
+
+
+def _player_html(audio: bytes, mime: str) -> str:
+    mime = mime if re.fullmatch(r"audio/[\w.+-]+", mime or "") else "audio/mpeg"
+    encoded = base64.b64encode(audio).decode("ascii")
+    return _PLAYER.replace("__AUDIO__", f'<script id="stt-audio" type="application/octet-stream" data-mime="{mime}">{encoded}</script>')
 
 
 def build_txt(segments, view: str = "split") -> str:
@@ -60,7 +91,8 @@ def _safe_filename(title: str) -> str:
     return (cleaned[:60] or "transkript")
 
 
-def build_html(segments, title: str, *, source: str = "", created: str | None = None) -> str:
+def build_html(segments, title: str, *, source: str = "", created: str | None = None,
+               audio: bytes | None = None, mime: str = "audio/mpeg") -> str:
     rows = clean_segments(segments)
     has_tr = any(r["tr"] for r in rows)
     duration = stamp(max((r["start"] for r in rows), default=0))
@@ -74,14 +106,18 @@ def build_html(segments, title: str, *, source: str = "", created: str | None = 
     items = []
     for i, row in enumerate(rows):
         label = stamp(row["start"])
-        raw = html.escape(row["text"], quote=True)
+        if row["words"]:
+            body, plain_text = _words_html(row["words"])
+        else:
+            body, plain_text = html.escape(row["text"]), row["text"]
+        raw = html.escape(plain_text, quote=True)
         tr = ""
         if row["tr"]:
             tr = f'<p class="tr" data-raw="{html.escape(row["tr"], quote=True)}">{html.escape(row["tr"])}</p>'
         items.append(
-            f'<article class="seg" data-i="{i}">'
-            f'<button class="ts" type="button" aria-label="{label} dan boshlab nusxalash">{label}</button>'
-            f'<div class="body"><p class="orig" data-raw="{raw}">{raw}</p>{tr}</div>'
+            f'<article class="seg" data-i="{i}" data-s="{row["start"]:.2f}">'
+            f'<button class="ts" type="button" aria-label="{label}">{label}</button>'
+            f'<div class="body"><p class="orig" data-raw="{raw}">{body}</p>{tr}</div>'
             f'</article>'
         )
 
@@ -98,6 +134,8 @@ def build_html(segments, title: str, *, source: str = "", created: str | None = 
         "JS": _JS,
         "DATA": _safe_json(data),
         "SEGMENTS": "\n".join(items),
+        "PLAYER": _player_html(audio, mime) if audio else "",
+        "BODY_CLASS": "has-audio" if audio else "",
     }
     return _TOKEN.sub(lambda m: values[m.group(1)], _TEMPLATE)
 
@@ -111,7 +149,7 @@ _TEMPLATE = """<!doctype html>
 <title>__TITLE__</title>
 <style>__CSS__</style>
 </head>
-<body>
+<body class="__BODY_CLASS__">
 <div class="progress" id="progress"></div>
 <header class="hero">
   <h1>__TITLE__</h1>
@@ -133,11 +171,33 @@ _TEMPLATE = """<!doctype html>
 <main id="list">__SEGMENTS__</main>
 <button class="btn toTop" id="top" type="button">↑ Yuqoriga</button>
 <div id="toast" role="status" aria-live="polite"></div>
+__PLAYER__
 <script id="stt-data" type="application/json">__DATA__</script>
 <script>__JS__</script>
 </body>
 </html>
 """
+
+_PLAYER = """<div class="player" id="player">
+  <div class="player-in">
+    <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Audio joyi">
+    <div class="player-row">
+      <span class="time" id="curTime">00:00</span>
+      <button class="btn" id="back" type="button" aria-label="5 soniya orqaga">−5s</button>
+      <button class="btn play" id="play" type="button" aria-label="Ijro etish">▶</button>
+      <button class="btn" id="fwd" type="button" aria-label="5 soniya oldinga">+5s</button>
+      <select class="btn" id="rate" aria-label="Tezlik">
+        <option value="0.75">0.75×</option><option value="1" selected>1×</option>
+        <option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+      </select>
+      <button class="btn" id="follow" type="button" aria-pressed="true" aria-label="Matnni avtomatik surish">📍</button>
+      <span class="time" id="durTime">--:--</span>
+    </div>
+    <div class="player-error" id="audioError" hidden>Bu brauzer audioni ijro eta olmadi. Faylni Chrome'da oching.</div>
+  </div>
+</div>
+<audio id="audio" preload="metadata"></audio>
+__AUDIO__"""
 
 _CSS = """
 :root{--bg:#f6f7fb;--surface:#ffffff;--text:#1b1d26;--muted:#6b7085;--line:#e3e6ef;--accent:#4f46e5;--accent-soft:#eceefe;--mark:#fde68a;--current:#c7d2fe;--radius:14px;color-scheme:light}
@@ -187,8 +247,27 @@ mark{background:var(--mark);color:inherit;border-radius:4px;padding:0 2px}
   .toolbar-inner{padding:10px 12px}
   .seg{padding:12px;gap:10px}
 }
+.w{border-radius:4px;transition:background .12s,color .12s}
+.has-audio .w,.has-audio .orig{cursor:pointer}
+.w.hit{background:var(--mark)}
+.seg.playing{background:var(--surface);border-color:var(--accent)}
+.seg.playing .w.said{color:var(--accent)}
+.seg.playing .w.now{background:var(--accent);color:#fff;box-shadow:0 0 0 2px var(--accent)}
+.seg.playing:not(:has(.w)) .orig{color:var(--accent);font-weight:600}
+.player{position:fixed;left:0;right:0;bottom:0;z-index:25;background:var(--surface);border-top:1px solid var(--line);box-shadow:0 -6px 24px rgba(0,0,0,.12);padding:8px 12px calc(10px + env(safe-area-inset-bottom))}
+.player-in{max-width:840px;margin:0 auto}
+.player input[type=range]{width:100%;accent-color:var(--accent);margin:0 0 6px}
+.player-row{display:flex;align-items:center;justify-content:center;gap:6px}
+.player-row .btn{padding:6px 10px}
+.player-row .play{min-width:56px;font-size:1.1rem;background:var(--accent);border-color:var(--accent);color:#fff}
+.time{font:600 .78rem ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--muted);min-width:44px;text-align:center}
+.player-error{color:#dc2626;font-size:.85rem;text-align:center;margin-top:6px}
+.has-audio main{padding-bottom:190px}
+.has-audio .toTop{bottom:120px}
+.has-audio #toast{bottom:130px}
+@media (max-width:400px){.time{display:none}}
 @media print{
-  .toolbar,.progress,.toTop,#toast{display:none!important}
+  .toolbar,.progress,.toTop,#toast,.player{display:none!important}
   body{background:#fff;color:#000}
   .seg{break-inside:avoid;border:0}
   .seg:hover{background:none}
@@ -246,8 +325,24 @@ _JS = r"""
     }
   }
 
+  // So'z span'lari bor qatorda ularni buzmasdan belgilaymiz.
+  function highlightWords(p, term) {
+    var ranges = [], text = p.textContent.toLowerCase(), t = term.toLowerCase(), i = 0;
+    while (t && (i = text.indexOf(t, i)) !== -1) { ranges.push([i, i + t.length]); i += t.length; }
+    var pos = 0;
+    [].forEach.call(p.childNodes, function (node) {
+      var end = pos + node.textContent.length;
+      if (node.nodeType === 1) {
+        var from = pos;
+        node.classList.toggle("hit", ranges.some(function (r) { return r[0] < end && r[1] > from; }));
+      }
+      pos = end;
+    });
+  }
+
   function highlight(el, term) {
     el.querySelectorAll(".orig, .tr").forEach(function (p) {
+      if (p.querySelector(".w")) { highlightWords(p, term); return; }
       var raw = p.getAttribute("data-raw") || "";
       if (!term) { p.textContent = raw; return; }
       var re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
@@ -367,6 +462,11 @@ _JS = r"""
     var seg = e.target.closest(".seg");
     if (!seg) return;
     var btn = e.target.closest(".ts");
+    if (seekTo) {
+      var word = e.target.closest(".w");
+      if (word) { seekTo(parseFloat(word.getAttribute("data-s"))); return; }
+      if (btn || e.target.closest(".orig")) { seekTo(parseFloat(seg.getAttribute("data-s"))); return; }
+    }
     if (btn) {
       var raw = seg.querySelector(".orig").getAttribute("data-raw") || "";
       copyText("[" + btn.textContent + "] " + raw, "Bo'lim nusxalandi ✅");
@@ -375,6 +475,119 @@ _JS = r"""
     segs.forEach(function (s) { s.classList.remove("focus"); });
     seg.classList.add("focus");
   });
+
+  // ---------- Audio pleer va karaoke ----------
+  var seekTo = null;
+  var audioNode = document.getElementById("stt-audio");
+  if (audioNode) (function () {
+    var audio = document.getElementById("audio");
+    var playBtn = document.getElementById("play");
+    var seek = document.getElementById("seek");
+    var curEl = document.getElementById("curTime");
+    var durEl = document.getElementById("durTime");
+    var followBtn = document.getElementById("follow");
+    var errBox = document.getElementById("audioError");
+    var starts = segs.map(function (s) { return parseFloat(s.getAttribute("data-s")); });
+    var active = -1, follow = true, dragging = false, frame = 0;
+
+    try {
+      var bin = atob(audioNode.textContent.trim());
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      audio.src = URL.createObjectURL(new Blob([bytes], { type: audioNode.getAttribute("data-mime") }));
+      audioNode.textContent = "";  // base64 nusxasi xotirada qolmasin
+    } catch (e) { errBox.hidden = false; }
+
+    function fmt(t) {
+      t = Math.max(0, Math.floor(t || 0));
+      var h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = t % 60;
+      function two(n) { return (n < 10 ? "0" : "") + n; }
+      return (h ? two(h) + ":" : "") + two(m) + ":" + two(s);
+    }
+    function duration() { return isFinite(audio.duration) ? audio.duration : 0; }
+
+    function findSeg(t) {
+      var lo = 0, hi = starts.length - 1, found = -1;
+      while (lo <= hi) {
+        var mid = (lo + hi) >> 1;
+        if (starts[mid] <= t) { found = mid; lo = mid + 1; } else hi = mid - 1;
+      }
+      return found;
+    }
+
+    function clearSeg(el) {
+      el.classList.remove("playing");
+      el.querySelectorAll(".w").forEach(function (w) { w.classList.remove("now", "said"); });
+    }
+
+    function sync() {
+      var t = audio.currentTime;
+      if (!dragging && duration()) seek.value = Math.round(t / duration() * 1000);
+      curEl.textContent = fmt(t);
+      var i = findSeg(t + 0.05);
+      if (i !== active) {
+        if (active >= 0) clearSeg(segs[active]);
+        active = i;
+        if (i >= 0) {
+          segs[i].classList.add("playing");
+          if (follow && !audio.paused && !segs[i].classList.contains("hidden")) {
+            segs[i].scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+        }
+      }
+      if (i < 0) return;
+      var words = segs[i].querySelectorAll(".w"), last = -1;
+      for (var k = 0; k < words.length; k++) {
+        if (parseFloat(words[k].getAttribute("data-s")) <= t + 0.05) last = k;
+      }
+      words.forEach(function (w, k) {
+        w.classList.toggle("said", k < last);
+        w.classList.toggle("now", k === last);
+      });
+    }
+
+    function loop() { sync(); if (!audio.paused) frame = requestAnimationFrame(loop); }
+    function play() { var p = audio.play(); if (p && p.catch) p.catch(function () {}); }
+    function toggle() { if (audio.paused) play(); else audio.pause(); }
+    function jump(t) {
+      audio.currentTime = Math.max(0, duration() ? Math.min(t, duration()) : t);
+      sync();
+    }
+    seekTo = function (t) { jump(t); play(); };
+
+    audio.addEventListener("play", function () {
+      playBtn.textContent = "⏸"; playBtn.setAttribute("aria-label", "Pauza");
+      cancelAnimationFrame(frame); loop();
+    });
+    audio.addEventListener("pause", function () {
+      playBtn.textContent = "▶"; playBtn.setAttribute("aria-label", "Ijro etish");
+      cancelAnimationFrame(frame); sync();
+    });
+    audio.addEventListener("loadedmetadata", function () { if (duration()) durEl.textContent = fmt(duration()); });
+    audio.addEventListener("durationchange", function () { if (duration()) durEl.textContent = fmt(duration()); });
+    audio.addEventListener("timeupdate", sync);
+    audio.addEventListener("seeked", sync);
+    audio.addEventListener("error", function () { errBox.hidden = false; });
+
+    playBtn.onclick = toggle;
+    document.getElementById("back").onclick = function () { jump(audio.currentTime - 5); };
+    document.getElementById("fwd").onclick = function () { jump(audio.currentTime + 5); };
+    document.getElementById("rate").onchange = function () {
+      audio.defaultPlaybackRate = audio.playbackRate = parseFloat(this.value);
+    };
+    followBtn.onclick = function () { follow = !follow; setPressed(followBtn, follow); };
+    seek.addEventListener("input", function () {
+      dragging = true;
+      if (duration()) curEl.textContent = fmt(seek.value / 1000 * duration());
+    });
+    seek.addEventListener("change", function () {
+      dragging = false;
+      if (duration()) jump(seek.value / 1000 * duration());
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.code === "Space" && !/^(INPUT|SELECT|BUTTON)$/.test(e.target.tagName)) { e.preventDefault(); toggle(); }
+    });
+  })();
 
   function onScroll() {
     var h = document.documentElement.scrollHeight - window.innerHeight;
