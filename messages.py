@@ -10,17 +10,17 @@ _STRINGS: dict[str, dict[str, str]] = {
     "uz": {
         "welcome": ("👋 <b>Assalomu alaykum, {name}!</b>\n\n🎙 <b>SHodlik AI</b> botiga xush kelibsiz.\n"
                     "Men audioni matnga aylantirib, tarjima qilib beraman.\n\n"
-                    "🚀 <b>Boshlash uchun ovozli xabar yoki audio fayl yuboring!</b>"),
-        "guide": ("👋 <b>Salom, {name}!</b>\n\nMen matnli xabarni tushunmayman, faqat audio bilan ishlayman.\n\n"
-                  "1️⃣ Ovozli xabar yoki audio fayl yuboring.\n2️⃣ Tarjima, ko'rinish va formatni tanlang.\n"
+                    "🚀 <b>Boshlash uchun ovozli xabar, audio yoki video yuboring!</b>"),
+        "guide": ("👋 <b>Salom, {name}!</b>\n\nMen matnli xabarni tushunmayman, faqat audio va video bilan ishlayman.\n\n"
+                  "1️⃣ Ovozli xabar, audio yoki video yuboring.\n2️⃣ Tarjima, ko'rinish va formatni tanlang.\n"
                   "3️⃣ Natija audioingizga javob sifatida keladi."),
-        "help": ("📚 <b>Botdan qanday foydalaniladi?</b>\n\n1. Audio yoki ovozli xabar yuboring.\n"
+        "help": ("📚 <b>Botdan qanday foydalaniladi?</b>\n\n1. Audio, ovozli xabar yoki video yuboring.\n"
                  "2. Bot tilni aniqlab, matnga aylantiradi.\n3. Tarjima tilini tanlang (yoki faqat original).\n"
                  "4. Ko'rinish: vaqtlar bilan yoki yaxlit matn.\n5. Format: PDF, chat yoki HTML (audio + karaoke).\n\n"
                  "⚠️ <i>Fayl hajmi 20MB dan oshmasligi kerak.</i>"),
         "menu_start": "🎧 Tahlil boshlash", "menu_site": "🌐 Saytga kirish", "menu_contact": "👨‍💻 Bog'lanish",
         "menu_help": "ℹ️ Yordam", "menu_lang": "⚙️ Til",
-        "send_audio": "🎙 Ovozli xabar yoki audio fayl yuboring.",
+        "send_audio": "🎙 Ovozli xabar, audio yoki video yuboring.",
         "web_prompt": "Veb-sahifaga o'tish:", "web_btn": "🌐 Saytni ochish",
         "contact_prompt": "👨‍💻 Admin bilan bog'lanish uchun tugmani bosing:", "contact_btn": "✍️ Adminga xabar yozish",
         "write_msg": "📝 <b>Xabaringizni yozing:</b>", "feedback_sent": "✅ Xabaringiz adminga yetkazildi.",
@@ -36,6 +36,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "p_ai": "AI tahlil qilmoqda...", "p_save": "Transkript arxivlanmoqda...",
         "p_render": "Natija tayyorlanmoqda...", "p_send": "Natija yuborilmoqda...",
         "timeout": "❌ Tahlil juda uzoq davom etdi va to'xtatildi. Kichikroq audio bilan urinib ko'ring.",
+        "no_audio": "❌ Faylda ovoz topilmadi yoki uni o'qib bo'lmadi.",
         "error": "❌ Tahlil vaqtida xatolik yuz berdi. Qayta urinib ko'ring.",
         "no_speech": "❌ Audio ichidan nutq topilmadi.",
         "not_found": "Audio topilmadi. Qayta yuboring.", "busy": "Kuting, natija tayyorlanmoqda...",
@@ -54,17 +55,17 @@ _STRINGS: dict[str, dict[str, str]] = {
     "ru": {
         "welcome": ("👋 <b>Здравствуйте, {name}!</b>\n\n🎙 Добро пожаловать в бот <b>SHodlik AI</b>.\n"
                     "Я превращаю аудио в текст и перевожу его.\n\n"
-                    "🚀 <b>Чтобы начать, отправьте голосовое сообщение или аудиофайл!</b>"),
-        "guide": ("👋 <b>Здравствуйте, {name}!</b>\n\nЯ не понимаю текстовые сообщения, работаю только с аудио.\n\n"
-                  "1️⃣ Отправьте голосовое или аудиофайл.\n2️⃣ Выберите перевод, вид и формат.\n"
+                    "🚀 <b>Чтобы начать, отправьте голосовое, аудио или видео!</b>"),
+        "guide": ("👋 <b>Здравствуйте, {name}!</b>\n\nЯ не понимаю текстовые сообщения, работаю только с аудио и видео.\n\n"
+                  "1️⃣ Отправьте голосовое, аудио или видео.\n2️⃣ Выберите перевод, вид и формат.\n"
                   "3️⃣ Результат придёт ответом на ваше аудио."),
-        "help": ("📚 <b>Как пользоваться ботом?</b>\n\n1. Отправьте аудио или голосовое сообщение.\n"
+        "help": ("📚 <b>Как пользоваться ботом?</b>\n\n1. Отправьте аудио, голосовое или видео.\n"
                  "2. Бот определит язык и переведёт речь в текст.\n3. Выберите язык перевода (или только оригинал).\n"
                  "4. Вид: с таймкодами или сплошным текстом.\n5. Формат: PDF, чат или HTML (аудио + караоке).\n\n"
                  "⚠️ <i>Размер файла — не более 20 МБ.</i>"),
         "menu_start": "🎧 Начать анализ", "menu_site": "🌐 Открыть сайт", "menu_contact": "👨‍💻 Связаться",
         "menu_help": "ℹ️ Помощь", "menu_lang": "⚙️ Язык",
-        "send_audio": "🎙 Отправьте голосовое сообщение или аудиофайл.",
+        "send_audio": "🎙 Отправьте голосовое, аудио или видео.",
         "web_prompt": "Перейти на веб-страницу:", "web_btn": "🌐 Открыть сайт",
         "contact_prompt": "👨‍💻 Чтобы связаться с админом, нажмите кнопку:", "contact_btn": "✍️ Написать админу",
         "write_msg": "📝 <b>Напишите ваше сообщение:</b>", "feedback_sent": "✅ Ваше сообщение доставлено админу.",
@@ -80,6 +81,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "p_ai": "AI анализирует...", "p_save": "Архивируем текст...",
         "p_render": "Готовим результат...", "p_send": "Отправляем результат...",
         "timeout": "❌ Обработка заняла слишком много времени и остановлена. Попробуйте аудио покороче.",
+        "no_audio": "❌ В файле нет звука или его не удалось прочитать.",
         "error": "❌ Ошибка во время обработки. Попробуйте ещё раз.",
         "no_speech": "❌ В аудио не найдена речь.",
         "not_found": "Аудио не найдено. Отправьте заново.", "busy": "Подождите, результат готовится...",
@@ -98,17 +100,17 @@ _STRINGS: dict[str, dict[str, str]] = {
     "en": {
         "welcome": ("👋 <b>Hello, {name}!</b>\n\n🎙 Welcome to the <b>SHodlik AI</b> bot.\n"
                     "I turn audio into text and translate it.\n\n"
-                    "🚀 <b>To start, send a voice message or an audio file!</b>"),
-        "guide": ("👋 <b>Hi, {name}!</b>\n\nI don't understand text messages, I only work with audio.\n\n"
-                  "1️⃣ Send a voice message or an audio file.\n2️⃣ Choose translation, layout and format.\n"
+                    "🚀 <b>To start, send a voice message, audio or video!</b>"),
+        "guide": ("👋 <b>Hi, {name}!</b>\n\nI don't understand text messages, I only work with audio and video.\n\n"
+                  "1️⃣ Send a voice message, audio or video.\n2️⃣ Choose translation, layout and format.\n"
                   "3️⃣ The result arrives as a reply to your audio."),
-        "help": ("📚 <b>How to use the bot</b>\n\n1. Send audio or a voice message.\n"
+        "help": ("📚 <b>How to use the bot</b>\n\n1. Send audio, a voice message or a video.\n"
                  "2. The bot detects the language and transcribes it.\n3. Pick a translation language (or original only).\n"
                  "4. Layout: with timestamps or as continuous text.\n5. Format: PDF, chat or HTML (audio + karaoke).\n\n"
                  "⚠️ <i>Files must be 20 MB or smaller.</i>"),
         "menu_start": "🎧 Start analysis", "menu_site": "🌐 Open website", "menu_contact": "👨‍💻 Contact",
         "menu_help": "ℹ️ Help", "menu_lang": "⚙️ Language",
-        "send_audio": "🎙 Send a voice message or an audio file.",
+        "send_audio": "🎙 Send a voice message, audio or video.",
         "web_prompt": "Go to the web page:", "web_btn": "🌐 Open site",
         "contact_prompt": "👨‍💻 Press the button to contact the admin:", "contact_btn": "✍️ Message the admin",
         "write_msg": "📝 <b>Write your message:</b>", "feedback_sent": "✅ Your message was delivered to the admin.",
@@ -124,6 +126,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "p_ai": "AI is transcribing...", "p_save": "Archiving the transcript...",
         "p_render": "Preparing the result...", "p_send": "Sending the result...",
         "timeout": "❌ Processing took too long and was stopped. Try a shorter audio.",
+        "no_audio": "❌ The file has no sound or could not be read.",
         "error": "❌ Something went wrong while processing. Please try again.",
         "no_speech": "❌ No speech found in the audio.",
         "not_found": "Audio not found. Please send it again.", "busy": "Please wait, preparing the result...",

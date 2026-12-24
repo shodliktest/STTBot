@@ -56,6 +56,10 @@ class NoSpeech(Exception):
     pass
 
 
+class NoAudio(Exception):
+    """Faylda ovoz yo'lagi yo'q yoki uni o'qib bo'lmadi."""
+
+
 JobKey = tuple[int, int]  # (chat_id, audio xabari ID) — har bir audio alohida sessiya
 
 # Bir vaqtda bitta transkripsiya: Community Cloud RAM uchun ataylab.
@@ -370,25 +374,45 @@ async def _refresh_queue() -> None:
             pass
 
 
-@dp.message(F.audio | F.voice)
+MEDIA_EXTENSIONS = (".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".flac", ".amr", ".wma",
+                    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".3gp", ".m4v")
+MAX_DOWNLOAD = 20 * 1024 * 1024  # Bot API: bot bundan katta faylni yuklab ololmaydi
+
+
+def _is_media_document(m: types.Message) -> bool:
+    doc = m.document
+    if not doc:
+        return False
+    if (doc.mime_type or "").startswith(("audio/", "video/")):
+        return True
+    return (doc.file_name or "").lower().endswith(MEDIA_EXTENSIONS)
+
+
+@dp.message(F.audio | F.voice | F.video | F.video_note)
+@dp.message(_is_media_document)
 async def handle_audio_file(m: types.Message):
-    media = m.audio or m.voice
+    media = m.audio or m.voice or m.video or m.video_note or m.document
     lang = database.get_lang(m.from_user.id)
     if database.get_config().get("maintenance") and m.from_user.id != ADMIN_ID:
         await m.answer(t(lang, "maintenance"))
         return
-    if media.file_size and media.file_size > 20 * 1024 * 1024:
+    if media.file_size and media.file_size > MAX_DOWNLOAD:
         await m.answer(t(lang, "too_big"), parse_mode="HTML")
         return
 
+    # Audio va ovozli xabar o'z holicha ishlatiladi, qolganidan ffmpeg bilan ovoz ajratiladi.
+    convert = not (m.audio or m.voice)
+    default_name = "Voice_Message" if m.voice else "Video" if (m.video or m.video_note) else "Audio"
+    mime = "audio/mpeg" if convert else getattr(media, "mime_type", None) or ("audio/mpeg" if m.audio else "audio/ogg")
     database.update_user(m.from_user, True)
     key: JobKey = (m.chat.id, m.message_id)
     data = user_data[key] = {
         "fid": media.file_id, "mid": m.message_id, "lang": lang,
         "uname": f"@{m.from_user.username}" if m.from_user.username else m.from_user.full_name,
-        "audio_name": m.audio.file_name if m.audio and m.audio.file_name else "Voice_Message",
+        "audio_name": getattr(media, "file_name", None) or default_name,
         "is_voice": bool(m.voice), "ts": time.monotonic(),
-        "mime": media.mime_type or ("audio/mpeg" if m.audio else "audio/ogg"),
+        "convert": convert, "mime": mime,
+        "audio_fid": None if convert else media.file_id,  # HTML pleer uchun audio
         "segments": None, "language": None, "tr_lang": None, "view": None, "busy": False,
     }
     await run_transcription(m, key, data)
@@ -401,6 +425,7 @@ async def run_transcription(m: types.Message, key: JobKey, data: dict):
     wait_msg = await m.answer(_queue_text(key, lang), parse_mode="HTML")
     queued_msgs[key] = wait_msg
     a_path = f"/tmp/stt_{key[0]}_{key[1]}.bin"
+    mp3_path = f"/tmp/stt_{key[0]}_{key[1]}.mp3"
     failure = None
     try:
         async with process_lock:
@@ -414,6 +439,8 @@ async def run_transcription(m: types.Message, key: JobKey, data: dict):
         failure = "timeout"
     except NoSpeech:
         failure = "no_speech"
+    except NoAudio:
+        failure = "no_audio"
     except Exception as e:
         print(f"Processing error: {e}")
         failure = "error"
@@ -421,7 +448,7 @@ async def run_transcription(m: types.Message, key: JobKey, data: dict):
         if key in queue_order:
             queue_order.remove(key)
         queued_msgs.pop(key, None)
-        delete_temp_files(a_path)
+        delete_temp_files(a_path, mp3_path)
         _last_job = time.monotonic()
         free_memory()
         print(f"Job done: {key}, bot RAM {memory_mb()} MB")
@@ -439,6 +466,34 @@ async def run_transcription(m: types.Message, key: JobKey, data: dict):
         await wait_msg.edit_text(text, reply_markup=markup, parse_mode="HTML")
     except Exception:
         await m.answer(text, reply_markup=markup, parse_mode="HTML")
+
+
+async def extract_audio(src: str, dst: str) -> None:
+    """Videodan (yoki fayl ko'rinishidagi audiodan) nutq uchun yengil mono MP3 oladi."""
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-v", "error", "-nostdin", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "22050", "-b:a", "32k", dst)
+    try:
+        if await proc.wait() != 0:
+            raise NoAudio()
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def _load_audio(data: dict) -> bytes:
+    """HTML pleer uchun audio baytlari."""
+    if data["audio_fid"]:
+        return await storage.download_file_id(data["audio_fid"])
+    # Arxivga saqlanmagan bo'lsa, manbadan qayta ajratib olamiz.
+    base = f"/tmp/stt_r{data['mid']}_{time.monotonic_ns()}"
+    try:
+        f_info = await bot.get_file(data["fid"])
+        await bot.download_file(f_info.file_path, f"{base}.bin")
+        await extract_audio(f"{base}.bin", f"{base}.mp3")
+        return await asyncio.to_thread(Path(f"{base}.mp3").read_bytes)
+    finally:
+        delete_temp_files(f"{base}.bin", f"{base}.mp3")
 
 
 async def _transcribe(a_path: str) -> dict:
@@ -480,7 +535,7 @@ async def _archive_new(file_hash: str, segments: list[dict], language: str | Non
         "audio_name": name,
         "language": language,
         "audio_message_id": saved_media["message_id"] if saved_media else None,
-        "audio_file_id": saved_media["file_id"] if saved_media else data["fid"],
+        "audio_file_id": saved_media["file_id"] if saved_media else data["audio_fid"],
         "transcript_message_id": json_msg.message_id,
         "transcript_file_id": json_msg.document.file_id,
         "pdf_file_id": pdf_msg.document.file_id,
@@ -524,23 +579,35 @@ async def _prepare(chat_id: int, data: dict, wait_msg: types.Message, a_path: st
 
     if segments:
         await database.reuse_audio(bot, file_hash, chat_id)
+        if data["convert"] and index.get("audio_file_id"):
+            data["audio_fid"] = index["audio_file_id"]
+            data["mime"] = index.get("mime") or data["mime"]
     else:
+        src_path = a_path
+        if data["convert"]:
+            src_path = f"{a_path[:-4]}.mp3"
+            await extract_audio(a_path, src_path)
         await _progress(wait_msg, 30, t(lang, "p_archive"))
+        saved_media = None
         try:
-            saved_media = await storage.save_audio(
-                data["fid"], "voice" if data.get("is_voice") else "audio", data.get("audio_name"))
+            if not data["convert"]:
+                saved_media = await storage.save_audio(
+                    data["fid"], "voice" if data.get("is_voice") else "audio", data.get("audio_name"))
+            elif Path(src_path).stat().st_size <= MAX_DOWNLOAD:  # kattasini keyin yuklab bo'lmaydi
+                saved_media = await storage.upload_audio(
+                    await asyncio.to_thread(Path(src_path).read_bytes), f"{file_title(data['audio_name'])}.mp3")
+                data["audio_fid"] = saved_media["file_id"]
         except Exception as e:
             print(f"Archive audio error: {e}")
-            saved_media = None
 
         await _progress(wait_msg, 40, t(lang, "p_ai"))
-        result = await _transcribe(a_path)
+        result = await _transcribe(src_path)
         segments, language = result.get("segments"), result.get("language")
         if not segments:
             raise NoSpeech()
 
         await _progress(wait_msg, 85, t(lang, "p_save"))
-        audio = await asyncio.to_thread(Path(a_path).read_bytes)
+        audio = await asyncio.to_thread(Path(src_path).read_bytes)
         archive = await _archive_new(file_hash, segments, language, data, saved_media, audio)
         await database.save_audio(bot, file_hash, archive, user_id=chat_id)
 
@@ -638,8 +705,7 @@ async def _deliver(chat_id: int, data: dict, fmt: str, status_msg: types.Message
                                       audio_lang=language_name(lang, data["language"]))
         await _send_bytes(chat_id, data["mid"], raw, f"{title}.pdf", pechat)
     elif fmt == "html":
-        f_info = await bot.get_file(data["fid"])
-        audio = (await bot.download_file(f_info.file_path)).read()
+        audio = await _load_audio(data)
         raw = await asyncio.to_thread(
             lambda: build_html(rows, title, source="SHodlik AI STT", created=now,
                                audio=audio, mime=data["mime"], lang=lang).encode("utf-8"))

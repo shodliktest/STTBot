@@ -78,3 +78,4 @@ Eslatma: Whisper va torch katta RAM talab qiladi. Community Cloud limiti past bo
 Interfeys tili (o'zbek, rus, ingliz) menyudagi "⚙️ Til" tugmasi yoki `/lang` bilan almashtiriladi.
 PDF `pdf_export.py` da yasaladi (fpdf2), shriftlar `fonts/` ichida (DejaVu). Xitoy/yapon yozuvlari qo'llab-quvvatlanmaydi.
 
+Audio va ovozli xabardan tashqari video, dumaloq video va fayl ko'rinishidagi audio/video ham qabul qilinadi (20 MB gacha). Ulardan `ffmpeg` (packages.txt) bilan ovoz MP3 qilib ajratiladi.

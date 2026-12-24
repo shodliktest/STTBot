@@ -32,6 +32,12 @@ class TelegramStorage:
         msg = await self.bot.send_audio(chat_id=self._id(), audio=file_id, caption=(filename or "STT AUDIO")[:1024])
         return {"message_id": msg.message_id, "file_id": msg.audio.file_id}
 
+    async def upload_audio(self, raw: bytes, filename: str) -> dict:
+        """Videodan ajratilgan audioni arxiv kanaliga yuklaydi."""
+        msg = await self.bot.send_audio(chat_id=self._id(), audio=BufferedInputFile(raw, filename=filename),
+                                        caption=filename[:1024])
+        return {"message_id": msg.message_id, "file_id": msg.audio.file_id}
+
     async def save_document(self, raw: bytes, filename: str, caption: str = "") -> types.Message:
         return await self.bot.send_document(
             chat_id=self._id(), document=BufferedInputFile(raw, filename=filename),
