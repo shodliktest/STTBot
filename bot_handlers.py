@@ -24,6 +24,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from deep_translator import GoogleTranslator
 
 import database
+import groq_stt
 import ram
 import user_list
 from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID, RAM_LIMIT_MB
@@ -521,6 +522,14 @@ async def _load_audio(data: dict) -> bytes:
 
 
 async def _transcribe(a_path: str) -> dict:
+    """Avval Groq API (kalitlar navbati), limit yoki xato bo'lsa mahalliy Whisper."""
+    remote = await groq_stt.transcribe(a_path)
+    if remote is not None:
+        return remote
+    return await _transcribe_local(a_path)
+
+
+async def _transcribe_local(a_path: str) -> dict:
     """Whisper'ni alohida jarayonda ishga tushiradi. Timeout bo'lsa jarayon to'xtatiladi."""
     out_path = f"{a_path}.json"
     proc = await asyncio.create_subprocess_exec(sys.executable, WORKER, a_path, out_path, WHISPER_MODEL)
