@@ -30,7 +30,7 @@ if problems:
     st.error("Streamlit Secrets to'liq emas (Manage app → Settings → Secrets):\n\n- " + "\n- ".join(problems))
     st.stop()
 
-from bot_handlers import dp, bot, cleanup_loop, reset_runtime
+from bot_handlers import dp, bot, cleanup_loop, ram_monitor, reset_runtime
 import database
 from config import ADMIN_ID, TELEGRAM_DB_CHANNEL_ID
 from database import get_stats, get_user_count, get_users_page, get_daily_user_growth, increment_page_view
@@ -63,6 +63,7 @@ def run_bot_in_background():
                 await asyncio.sleep(30)
         saver = asyncio.create_task(database.autosave(bot, ADMIN_ID))
         cleaner = asyncio.create_task(cleanup_loop())  # RAM va vaqtinchalik fayllar
+        watcher = asyncio.create_task(ram_monitor())  # 80% dan oshsa adminga xabar
         try:
             await bot.delete_webhook(drop_pending_updates=True)
             await dp.start_polling(bot, handle_signals=False)
@@ -71,6 +72,7 @@ def run_bot_in_background():
         finally:
             saver.cancel()
             cleaner.cancel()
+            watcher.cancel()
             await database.flush(bot)
             await bot.session.close()  # keyingi ishga tushishda yangi sessiya ochiladi
 
