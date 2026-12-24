@@ -1,9 +1,8 @@
 streamlit>=1.50,<2
 aiogram>=3.0,<4
-openai-whisper>=20240930
+faster-whisper>=1.1
 deep-translator>=1.11
 pytz>=2024.1
-torch>=2.2
 
 pandas>=2.1
 fpdf2>=2.8
