@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import ctypes
 import gc
 import glob
@@ -10,6 +11,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F, types
@@ -70,6 +72,8 @@ render_slots = asyncio.Semaphore(2)    # tarjima va PDF/HTML tayyorlash
 queue_order: list[JobKey] = []         # navbatda turganlar (birinchisi keyingi)
 queued_msgs: dict[JobKey, types.Message] = {}
 JOB_TIMEOUT = 15 * 60                  # bitta audio uchun maksimal vaqt (sekund)
+TRANSLATE_TIMEOUT = 15                 # Google tarjimaga bitta so'rov
+RENDER_TIMEOUT = 10 * 60               # tarjima + fayl tayyorlash + yuborish
 user_data: dict[JobKey, dict[str, Any]] = {}
 
 # ---------------- RAM avto-tozalash ----------------
@@ -136,6 +140,19 @@ def get_file_hash(filepath: str) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _limit_translator_requests() -> None:
+    """deep_translator so'rovlarida timeout yo'q: Google javob bermasa, so'rov abadiy osilib qoladi."""
+    try:
+        import requests
+        from deep_translator import google
+    except ImportError:
+        return
+    google.requests = SimpleNamespace(get=functools.partial(requests.get, timeout=TRANSLATE_TIMEOUT))
+
+
+_limit_translator_requests()
 
 
 def translate_text(text: str, target: str) -> str:
@@ -423,7 +440,13 @@ async def run_transcription(m: types.Message, key: JobKey, data: dict):
     global _last_job
     lang = data["lang"]
     queue_order.append(key)
-    wait_msg = await m.answer(_queue_text(key, lang), parse_mode="HTML")
+    try:
+        wait_msg = await m.answer(_queue_text(key, lang), parse_mode="HTML")
+    except Exception as e:  # user botni bloklagan va h.k.: navbatda "arvoh" qolmasin
+        print(f"Queue message failed: {key}: {e}")
+        queue_order.remove(key)
+        user_data.pop(key, None)
+        return
     queued_msgs[key] = wait_msg
     a_path = f"/tmp/stt_{key[0]}_{key[1]}.bin"
     mp3_path = f"/tmp/stt_{key[0]}_{key[1]}.mp3"
@@ -667,11 +690,13 @@ async def run_render(call: types.CallbackQuery):
     data["busy"] = True
     await call.answer()
     try:
+        await _progress(call.message, 10, t(lang, "p_render"))  # joy bo'shashini kutayotganda ham ko'rinsin
         async with render_slots:
             await _progress(call.message, 30, t(lang, "p_render"))
-            await _deliver(key[0], data, fmt, call.message)
+            # Muddatsiz ish joyni egallab, hamma userlarni to'sib qo'ymasin.
+            await asyncio.wait_for(_deliver(key[0], data, fmt, call.message), timeout=RENDER_TIMEOUT)
     except Exception as e:
-        print(f"Render error: {e}")
+        print(f"Render error: {e!r}")
         data["busy"] = False
         data["ts"] = time.monotonic()
         await call.message.answer(t(lang, "error"))
