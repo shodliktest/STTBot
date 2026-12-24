@@ -17,7 +17,7 @@ URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 DEFAULT_BLOCK = 60 * 60          # 429 bo'lsa va Retry-After yo'q bo'lsa, 1 soat chetlanadi
 MAX_BLOCK = 24 * 60 * 60         # kunlik limit uchun
 BAD_KEY_BLOCK = MAX_BLOCK        # 401/403: kalit noto'g'ri yoki o'chirilgan
-TIMEOUT = (15, 900)              # (ulanish, o'qish) sekund
+TIMEOUT = (15, 180)              # (ulanish, o'qish) sekund; keyin mahalliy Whisper ishlaydi
 
 # Groq ko'rsatadigan to'liq til nomlari -> bot ishlatadigan kod
 LANG_CODES = {
@@ -56,6 +56,23 @@ def available() -> bool:
     return bool(_pool and _pool.order())
 
 
+def _filename(path: str) -> str:
+    """Fayl boshidagi belgilarga qarab kengaytma tanlaydi."""
+    with open(path, "rb") as f:
+        head = f.read(12)
+    if head.startswith(b"OggS"):
+        return "audio.ogg"
+    if head.startswith(b"RIFF"):
+        return "audio.wav"
+    if head.startswith(b"fLaC"):
+        return "audio.flac"
+    if head[4:8] == b"ftyp":
+        return "audio.m4a"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "audio.webm"
+    return "audio.mp3"
+
+
 def _parse(data: dict) -> dict:
     """Groq javobini bot formatiga keltiradi: segmentlar va har so'zning vaqti."""
     words = data.get("words") or []
@@ -82,7 +99,7 @@ def _transcribe_sync(path: str) -> dict | None:
                 resp = requests.post(
                     URL,
                     headers={"Authorization": f"Bearer {_pool.keys[i]}"},
-                    files={"file": ("audio.mp3", f, "application/octet-stream")},
+                    files={"file": (_filename(path), f, "application/octet-stream")},
                     data={"model": GROQ_MODEL, "response_format": "verbose_json",
                           "timestamp_granularities[]": ["word", "segment"]},
                     timeout=TIMEOUT,
