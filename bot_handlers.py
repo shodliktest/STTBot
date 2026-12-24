@@ -22,8 +22,9 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from deep_translator import GoogleTranslator
 
 import database
+import ram
 import user_list
-from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID
+from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID, RAM_LIMIT_MB
 from html_export import HTML_VERSION, build_html, clean_segments, stamp
 from pdf_export import build_pdf
 from telegram_storage import TelegramStorage
@@ -725,6 +726,31 @@ async def _deliver(chat_id: int, data: dict, fmt: str, status_msg: types.Message
 @dp.message(F.text == "🔑 Admin Panel", F.chat.id == ADMIN_ID)
 async def admin_main(m: types.Message):
     await m.answer("🛠 <b>Admin Boshqaruv Paneli</b>", reply_markup=get_admin_kb(), parse_mode="HTML")
+
+
+def _ram_state() -> tuple[bool, int]:
+    return process_lock.locked(), len(queue_order)
+
+
+async def ram_monitor() -> None:
+    async def send(text: str):
+        await bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+    await ram.monitor(send, _ram_state, RAM_LIMIT_MB)
+
+
+@dp.callback_query(F.data.in_({"adm_ram", "adm_ram_refresh"}), F.from_user.id == ADMIN_ID)
+async def ram_cb(call: types.CallbackQuery):
+    text = ram.report(ram.usage(RAM_LIMIT_MB), *_ram_state())
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔄 Yangilash", callback_data="adm_ram_refresh")
+    try:
+        if call.data == "adm_ram_refresh":
+            await call.message.edit_text(text, reply_markup=kb.as_markup(), parse_mode="HTML")
+        else:
+            await call.message.answer(text, reply_markup=kb.as_markup(), parse_mode="HTML")
+    except Exception as e:  # matn o'zgarmagan bo'lsa Telegram xato qaytaradi
+        print(f"RAM report: {e}")
+    await call.answer()
 
 
 @dp.callback_query(F.data == "adm_stats")

@@ -44,6 +44,7 @@ def get_format_kb(lang, mid):
 def get_admin_kb():
     kb = InlineKeyboardBuilder()
     kb.button(text="📊 Statistika", callback_data="adm_stats")
+    kb.button(text="🧠 RAM holati", callback_data="adm_ram")
     kb.button(text="📋 Userlar Ro'yxati", callback_data="adm_list_menu")
     kb.button(text="📁 Transkriptlarni ko'rish", callback_data="adm_view_ts") # YANGI
     kb.button(text="📢 Broadcast (Reklama)", callback_data="adm_bc")
