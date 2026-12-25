@@ -73,6 +73,9 @@ render_slots = asyncio.Semaphore(2)    # tarjima va PDF/HTML tayyorlash
 queue_order: list[JobKey] = []         # navbatda turganlar (birinchisi keyingi)
 queued_msgs: dict[JobKey, types.Message] = {}
 JOB_TIMEOUT = 15 * 60                  # bitta audio uchun maksimal vaqt (sekund)
+SENTENCE_END = re.compile(r"[.!?…؟。][\"'»”)\]]*$")
+SENTENCE_LIMIT = 500                   # tinish belgisiz matn shu uzunlikda kesiladi
+SENTENCE_PAUSE = 2.0                   # sekund; bundan uzun jimlik gapni tugatadi
 TRANSLATE_RETRY_DELAY = 2              # rad etilgan qatorni qayta urinishdan oldin (sekund)
 TRANSLATE_TIMEOUT = 15                 # Google tarjimaga bitta so'rov
 RENDER_TIMEOUT = 10 * 60               # tarjima + fayl tayyorlash + yuborish
@@ -161,6 +164,36 @@ def translate_text(text: str, target: str) -> str:
     return GoogleTranslator(source="auto", target=target).translate(text)
 
 
+def merge_sentences(rows: list[dict]) -> list[dict]:
+    """Whisper bo'laklarini to'liq gaplarga birlashtiradi (vaqt va so'zlar saqlanadi).
+
+    Gap tinish belgisi bilan tugaydi. Tinish belgisi bo'lmasa, uzun pauza yoki uzunlik chegarasida kesiladi.
+    """
+    merged: list[dict] = []
+    cur = None
+    for row in rows:
+        if cur and (row["start"] - cur["end"] > SENTENCE_PAUSE
+                    or len(cur["text"]) + len(row["text"]) > SENTENCE_LIMIT):
+            merged.append(cur)
+            cur = None
+        if cur is None:
+            cur = dict(row, words=list(row["words"]), has_words=bool(row["words"]))
+        else:
+            cur["text"] += " " + row["text"]
+            cur["end"] = row["end"]
+            cur["words"] += row["words"]
+            cur["has_words"] = cur["has_words"] and bool(row["words"])
+        if SENTENCE_END.search(cur["text"]):
+            merged.append(cur)
+            cur = None
+    if cur:
+        merged.append(cur)
+    for row in merged:
+        if not row.pop("has_words"):  # so'z vaqtlari to'liq bo'lmasa, butun gap birga yonadi
+            row["words"] = []
+    return merged
+
+
 async def _translate_line(text: str, target: str) -> str:
     """Bitta qator. Google vaqtincha rad etsa, biroz kutib yana bir marta uriniladi."""
     for attempt in (1, 2):
@@ -175,10 +208,11 @@ async def _translate_line(text: str, target: str) -> str:
 
 async def build_segments(segments: list[dict], tr_lang: str) -> tuple[list[dict], int]:
     """`tr` maydoniga tarjima qo'shadi. Qaytaradi: (qatorlar, tarjima qilinmaganlar soni).
-    Har qator alohida tarjima qilinadi. Arxivda faqat asl transkript saqlanadi."""
+    Tarjimada har qator bitta to'liq gap bo'ladi. Arxivda faqat asl transkript saqlanadi."""
     rows = clean_segments(segments)
     if tr_lang not in TARGETS:
         return rows, 0
+    rows = merge_sentences(rows)
     failed = in_a_row = 0
     for row in rows:
         translated = ""
