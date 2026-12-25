@@ -327,7 +327,7 @@ async def contact_h(m: types.Message):
 async def web_h(m: types.Message):
     lang = database.get_lang(m.from_user.id)
     kb = InlineKeyboardBuilder()
-    kb.button(text=t(lang, "web_btn"), url="https://shodlikai.github.io/new_3/dastur.html")
+    kb.button(text=t(lang, "web_btn"), url="https://shodlikai.github.io/new_3/dastur.html", style="primary")
     await m.answer(t(lang, "web_prompt"), reply_markup=kb.as_markup())
 
 
@@ -821,7 +821,7 @@ async def ram_monitor() -> None:
 async def ram_cb(call: types.CallbackQuery):
     text = ram.report(ram.usage(RAM_LIMIT_MB), *_ram_state())
     kb = InlineKeyboardBuilder()
-    kb.button(text="🔄 Yangilash", callback_data="adm_ram_refresh")
+    kb.button(text="🔄 Yangilash", callback_data="adm_ram_refresh", style="primary")
     try:
         if call.data == "adm_ram_refresh":
             await call.message.edit_text(text, reply_markup=kb.as_markup(), parse_mode="HTML")
