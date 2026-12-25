@@ -50,6 +50,7 @@ class _Pool:
 
 
 _pool = _Pool(GROQ_KEYS) if GROQ_KEYS else None
+print(f"Groq kalitlari: {len(GROQ_KEYS)} ta")
 
 
 def available() -> bool:

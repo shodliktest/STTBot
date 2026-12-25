@@ -552,6 +552,7 @@ async def _transcribe(a_path: str) -> dict:
     remote = await groq_stt.transcribe(a_path)
     if remote is not None:
         return remote
+    print("Groq natija bermadi yoki kalit yo'q: mahalliy Whisper ishlaydi")
     return await _transcribe_local(a_path)
 
 

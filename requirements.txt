@@ -1,6 +1,7 @@
 streamlit>=1.50,<2
 aiogram>=3.0,<4
 faster-whisper>=1.1
+av>=11,<19
 deep-translator>=1.11
 pytz>=2024.1
 requests>=2.31
