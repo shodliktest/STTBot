@@ -27,34 +27,48 @@ LANG_CODES = {
 }
 
 
+class GroqError(Exception):
+    def __init__(self, message: str, fatal: bool = False):
+        super().__init__(message)
+        self.fatal = fatal
+
+
 class _Pool:
+    """Kalitlar navbati. Limit transkripsiya ("stt") va tarjima ("chat") uchun alohida hisoblanadi."""
+
     def __init__(self, keys: list[str]):
         self.keys = keys
-        self.blocked_until: dict[int, float] = {}
+        self.blocked_until: dict[tuple[str, int], float] = {}
         self.next = 0
         self.lock = threading.Lock()
 
-    def order(self) -> list[int]:
+    def order(self, kind: str = "stt") -> list[int]:
         """Hozir ishlatsa bo'ladigan kalitlar, navbat bo'yicha aylanib."""
         now = time.time()
         with self.lock:
             idx = [(self.next + i) % len(self.keys) for i in range(len(self.keys))]
             self.next = (self.next + 1) % len(self.keys)
-        return [i for i in idx if self.blocked_until.get(i, 0) <= now]
+        return [i for i in idx if self.blocked_until.get((kind, i), 0) <= now]
 
-    def block(self, i: int, seconds: float) -> None:
+    def block(self, i: int, seconds: float, kind: str | None = None) -> None:
+        """kind=None: kalit ikkala xizmat uchun ham chetlanadi (noto'g'ri kalit)."""
         seconds = min(max(seconds, 60), MAX_BLOCK)
         with self.lock:
-            self.blocked_until[i] = time.time() + seconds
-        print(f"Groq key #{i + 1} chetlandi: {int(seconds)} soniya")
+            for k in ((kind,) if kind else ("stt", "chat")):
+                self.blocked_until[(k, i)] = time.time() + seconds
+        print(f"Groq key #{i + 1} chetlandi ({kind or 'hammasi'}): {int(seconds)} soniya")
 
 
 _pool = _Pool(GROQ_KEYS) if GROQ_KEYS else None
 print(f"Groq kalitlari: {len(GROQ_KEYS)} ta")
 
 
-def available() -> bool:
-    return bool(_pool and _pool.order())
+def has_keys() -> bool:
+    return _pool is not None
+
+
+def available(kind: str = "stt") -> bool:
+    return bool(_pool and _pool.order(kind))
 
 
 def _filename(path: str) -> str:
@@ -94,7 +108,7 @@ def _parse(data: dict) -> dict:
 def _transcribe_sync(path: str) -> dict | None:
     if _pool is None:
         return None
-    for i in _pool.order()[:3]:  # bitta audio uchun ko'pi bilan 3 kalit sinaladi
+    for i in _pool.order("stt")[:3]:  # bitta audio uchun ko'pi bilan 3 kalit sinaladi
         try:
             with open(path, "rb") as f:
                 resp = requests.post(
@@ -115,7 +129,7 @@ def _transcribe_sync(path: str) -> dict | None:
                 retry = float(resp.headers.get("retry-after", DEFAULT_BLOCK))
             except ValueError:
                 retry = DEFAULT_BLOCK
-            _pool.block(i, retry)
+            _pool.block(i, retry, "stt")
             continue
         if resp.status_code in (401, 403):
             _pool.block(i, BAD_KEY_BLOCK)
@@ -134,38 +148,40 @@ async def transcribe(path: str) -> dict | None:
 CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 
-def chat(system: str, user: str, model: str) -> str | None:
-    """Groq chat: javob matni, yoki None (kalit yo'q, limit, xato). Kalitlar navbat bilan ishlatiladi."""
+def chat(system: str, user: str, model: str) -> str:
+    """Groq chat javobi. Ishlamasa GroqError (sababi bilan, kalitsiz)."""
     if _pool is None:
-        return None
-    for i in _pool.order()[:3]:
+        raise GroqError("kalit yo'q", fatal=True)
+    body = {"model": model, "temperature": 0.2,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    if model.startswith("openai/gpt-oss"):
+        body.update(reasoning_effort="low", include_reasoning=False)
+    reason = "hamma kalitlar vaqtincha band"
+    for i in _pool.order("chat")[:3]:
         try:
-            resp = requests.post(
-                CHAT_URL,
-                headers={"Authorization": f"Bearer {_pool.keys[i]}"},
-                json={"model": model, "temperature": 0,
-                      "messages": [{"role": "system", "content": system},
-                                   {"role": "user", "content": user}]},
-                timeout=TIMEOUT,
-            )
+            resp = requests.post(CHAT_URL, headers={"Authorization": f"Bearer {_pool.keys[i]}"},
+                                 json=body, timeout=(10, 60))
         except requests.RequestException as e:
-            print(f"Groq chat xatosi: {type(e).__name__}")
+            reason = type(e).__name__
             continue
         if resp.status_code == 200:
             try:
                 return str(resp.json()["choices"][0]["message"]["content"])
             except (KeyError, IndexError, TypeError, ValueError):
-                return None
+                raise GroqError("kutilmagan javob") from None
+        reason = f"HTTP {resp.status_code}"
         if resp.status_code == 429:
             try:
                 retry = float(resp.headers.get("retry-after", DEFAULT_BLOCK))
             except ValueError:
                 retry = DEFAULT_BLOCK
-            _pool.block(i, retry)
-            continue
-        if resp.status_code in (401, 403):
+            _pool.block(i, retry, "chat")
+        elif resp.status_code in (401, 403):
             _pool.block(i, BAD_KEY_BLOCK)
-            continue
-        print(f"Groq chat javob: {resp.status_code}")
-        return None
-    return None
+        else:  # model o'chirilgan yoki so'rov xatosi: boshqa kalit ham yordam bermaydi
+            try:
+                reason += f" {resp.json()['error']['message'][:120]}"
+            except (KeyError, TypeError, ValueError):
+                pass
+            raise GroqError(reason, fatal=resp.status_code in (400, 404))
+    raise GroqError(reason)

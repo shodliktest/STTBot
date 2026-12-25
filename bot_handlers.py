@@ -72,8 +72,8 @@ queue_order: list[JobKey] = []         # navbatda turganlar (birinchisi keyingi)
 queued_msgs: dict[JobKey, types.Message] = {}
 JOB_TIMEOUT = 15 * 60                  # bitta audio uchun maksimal vaqt (sekund)
 SENTENCE_END = re.compile(r"[.!?…؟。][\"'»”)\]]*$")
-SENTENCE_LIMIT = 200                   # tinish belgisiz matn shu uzunlikda kesiladi
-SENTENCE_PAUSE = 2.0                   # sekund; bundan uzun jimlik gapni tugatadi
+SENTENCE_LIMIT = 600                   # tinish belgisiz matn shu uzunlikda kesiladi
+SENTENCE_PAUSE = 3.0                   # sekund; bundan uzun jimlik gapni tugatadi
 RENDER_TIMEOUT = 10 * 60               # tarjima + fayl tayyorlash + yuborish
 user_data: dict[JobKey, dict[str, Any]] = {}
 
@@ -145,6 +145,27 @@ def get_file_hash(filepath: str) -> str:
 
 
 
+def split_sentences(rows: list[dict]) -> list[dict]:
+    """Bitta Whisper bo'lagi ichida gap tugasa, so'z vaqtlari bo'yicha o'sha joydan bo'ladi."""
+    out: list[dict] = []
+    for row in rows:
+        words = row["words"]
+        if not words or "".join(w["w"] for w in words).split() != row["text"].split():
+            out.append(row)
+            continue
+        first = 0
+        for i, word in enumerate(words):
+            last = i == len(words) - 1
+            if not (last or SENTENCE_END.search(word["w"].strip())):
+                continue
+            part = words[first:i + 1]
+            out.append(dict(row, words=part, text="".join(w["w"] for w in part).strip(),
+                            start=row["start"] if first == 0 else part[0]["s"],
+                            end=row["end"] if last else part[-1]["e"]))
+            first = i + 1
+    return out
+
+
 def merge_sentences(rows: list[dict]) -> list[dict]:
     """Whisper bo'laklarini to'liq gaplarga birlashtiradi (vaqt va so'zlar saqlanadi).
 
@@ -181,7 +202,7 @@ async def build_segments(segments: list[dict], tr_lang: str, source: str | None 
     rows = clean_segments(segments)
     if tr_lang not in TARGETS:
         return rows, 0
-    rows = merge_sentences(rows)
+    rows = merge_sentences(split_sentences(rows))
     texts = [" ".join(row["text"].split()) for row in rows]
     translated, failed = await translator.translate_many(texts, tr_lang, source)
     for row, text in zip(rows, translated):
@@ -731,6 +752,23 @@ async def run_render(call: types.CallbackQuery):
         pass
 
 
+_tr_alerted_at = 0.0
+
+
+async def _alert_translation() -> None:
+    """Hech bir tarjima xizmati ishlamadi: admin sababini logsiz ko'rsin (15 daqiqada bir marta)."""
+    global _tr_alerted_at
+    if time.time() - _tr_alerted_at < 15 * 60:
+        return
+    _tr_alerted_at = time.time()
+    try:
+        await bot.send_message(ADMIN_ID, "⚠️ Tarjima ishlamadi. Sabablar:\n"
+                               f"{translator.errors() or 'noma`lum'}\n\n"
+                               "Tekshirish: Admin Panel → 🌐 Tarjima testi")
+    except Exception as e:
+        print(f"Translation alert failed: {e}")
+
+
 async def _deliver(chat_id: int, data: dict, fmt: str, status_msg: types.Message) -> None:
     lang, view, tr_lang = data["lang"], data["view"] or "split", data["tr_lang"] or "orig"
     rows, failed = await build_segments(data["segments"], tr_lang, data.get("language"))
@@ -740,6 +778,8 @@ async def _deliver(chat_id: int, data: dict, fmt: str, status_msg: types.Message
     pechat = get_pechat_html(lang, clean_text(data["uname"]), bot_me.username, now)
     if failed:
         pechat += "\n\n" + t(lang, "tr_failed" if failed == len(rows) else "tr_partial")
+        if failed == len(rows):
+            await _alert_translation()
 
     await _progress(status_msg, 70, t(lang, "p_send"))
     if fmt == "pdf":
@@ -792,6 +832,19 @@ async def ram_cb(call: types.CallbackQuery):
     except Exception as e:  # matn o'zgarmagan bo'lsa Telegram xato qaytaradi
         print(f"RAM report: {e}")
     await call.answer()
+
+
+@dp.callback_query(F.data == "adm_tr", F.from_user.id == ADMIN_ID)
+async def translation_test_cb(call: types.CallbackQuery):
+    await call.answer()
+    msg = await call.message.answer("🌐 Tarjima xizmatlari tekshirilmoqda...")
+    lines = [f"🌐 Tarjima testi (kod v{translator.VERSION})", f"Uz → Ru: {translator.SAMPLE}", ""]
+    for name, ok, note, seconds in await translator.self_test():
+        if ok is None:
+            lines.append(f"➖ {name}: {note}")
+        else:
+            lines.append(f"{'✅' if ok else '❌'} {name} ({seconds:.1f}s): {note[:200]}")
+    await msg.edit_text("\n".join(lines), parse_mode=None)
 
 
 @dp.callback_query(F.data == "adm_stats")

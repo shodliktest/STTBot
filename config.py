@@ -10,6 +10,11 @@ WHISPER_MODEL = str(st.secrets.get("WHISPER_MODEL", "base"))
 GROQ_KEYS = [str(v) for v in (st.secrets.get(f"GROQ_API_KEY{i}") for i in range(1, 11)) if v]
 GROQ_MODEL = str(st.secrets.get("GROQ_MODEL", "whisper-large-v3"))
 # Tarjima uchun Groq LLM modeli (matn modeli, transkripsiya emas)
-GROQ_TRANSLATE_MODEL = str(st.secrets.get("GROQ_TRANSLATE_MODEL", "llama-3.3-70b-versatile"))
+GROQ_TRANSLATE_MODEL = str(st.secrets.get("GROQ_TRANSLATE_MODEL", "openai/gpt-oss-120b"))
+if GROQ_TRANSLATE_MODEL.startswith("llama-"):  # Groq bu modellarni 2026-08-16 da o'chirgan
+    GROQ_TRANSLATE_MODEL = "openai/gpt-oss-120b"
+# Ixtiyoriy rasmiy tarjima kaliti (Azure Translator, bepul F0 rejasi)
+AZURE_KEY = str(st.secrets.get("AZURE_TRANSLATOR_KEY", ""))
+AZURE_REGION = str(st.secrets.get("AZURE_TRANSLATOR_REGION", ""))
 RAM_LIMIT_MB = int(st.secrets.get("RAM_LIMIT_MB", 0))  # 0 = avtomatik aniqlash
 UZ_TZ = pytz.timezone("Asia/Tashkent")
