@@ -12,7 +12,7 @@ import re
 from datetime import datetime
 
 _TOKEN = re.compile(r"__(TITLE|META|TR_BTN|CSS|JS|DATA|SEGMENTS|PLAYER|BODY_CLASS|LANG|L_[a-z_]+?)__")
-HTML_VERSION = 2  # arxivdagi eski HTML (audiosiz) qayta ishlatilmasligi uchun
+HTML_VERSION = 3  # arxivdagi eski HTML (audiosiz) qayta ishlatilmasligi uchun
 
 
 # Sahifadagi yozuvlar: (o'zbek, rus, ingliz)
@@ -59,6 +59,31 @@ def stamp(seconds: float) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
+def _letters(value: str) -> str:
+    return re.sub(r"\W+", "", value).casefold()
+
+
+def _align_words(text: str, words: list[dict]) -> list[dict]:
+    """So'z matni qator matnidan, vaqti so'zlar ro'yxatidan olinadi.
+
+    Groq/OpenAI so'zlarni bo'shliq va tinish belgisisiz qaytaradi, faster-whisper esa bo'shliq bilan.
+    """
+    joined = "".join(w["w"] for w in words)
+    if not words or joined.split() == text.split() and (joined[:1].isspace() or len(words) > len(text.split())):
+        return words  # faster-whisper formati (bo'shliqli) yoki bo'shliqsiz yoziladigan til
+    owner = [i for i, w in enumerate(words) for _ in _letters(w["w"])]  # har harf qaysi so'zniki
+    if not owner:
+        return []
+    out, pos = [], 0
+    for token in text.split():
+        size = len(_letters(token))
+        first = words[owner[min(pos, len(owner) - 1)]]
+        last = words[owner[min(pos + max(size, 1) - 1, len(owner) - 1)]]
+        pos += size
+        out.append({"w": " " + token, "s": first["s"], "e": last["e"]})
+    return out
+
+
 def clean_segments(segments) -> list[dict]:
     rows = []
     for seg in segments or []:
@@ -79,7 +104,7 @@ def clean_segments(segments) -> list[dict]:
             "end": float(seg.get("end", start) or start),
             "text": text,
             "tr": str(seg.get("tr") or "").strip(),
-            "words": words,
+            "words": _align_words(text, words),
         })
     return rows
 

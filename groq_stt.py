@@ -6,8 +6,10 @@ Kalitlar hech qachon log yoki javobga yozilmaydi.
 """
 from __future__ import annotations
 
+import io
 import threading
 import time
+import wave
 
 import requests
 
@@ -94,15 +96,57 @@ def _parse(data: dict) -> dict:
     segs = data.get("segments") or []
     if not segs and (data.get("text") or "").strip():
         segs = [{"start": 0.0, "end": float(data.get("duration") or 0), "text": data["text"]}]
-    out = []
-    for s in segs:
-        start, end = float(s.get("start", 0)), float(s.get("end", 0))
-        ws = [{"w": str(w.get("word", "")), "s": round(float(w["start"]), 2), "e": round(float(w["end"]), 2)}
-              for w in words if start - 0.01 <= float(w.get("start", 0)) < end + 0.01]
-        out.append({"start": round(start, 2), "end": round(end, 2), "text": str(s.get("text", "")), "words": ws})
+    out = [{"start": round(float(s.get("start", 0)), 2), "end": round(float(s.get("end", 0)), 2),
+            "text": str(s.get("text", "")), "words": []} for s in segs]
+    k = 0
+    for w in words if out else []:  # har so'z o'rtasi tushgan bitta qatorga beriladi
+        start, end = float(w["start"]), float(w["end"])
+        while k < len(out) - 1 and (start + end) / 2 >= out[k]["end"]:
+            k += 1
+        out[k]["words"].append({"w": str(w.get("word", "")), "s": round(start, 2), "e": round(end, 2)})
     raw = str(data.get("language") or "").strip().lower()
     code = LANG_CODES.get(raw, raw[:2] or None)
     return {"language": code, "segments": out}
+
+
+def _post_audio(key: str, name: str, fileobj):
+    return requests.post(
+        URL,
+        headers={"Authorization": f"Bearer {key}"},
+        files={"file": (name, fileobj, "application/octet-stream")},
+        data={"model": GROQ_MODEL, "response_format": "verbose_json",
+              "timestamp_granularities[]": ["word", "segment"]},
+        timeout=TIMEOUT,
+    )
+
+
+def probe() -> list[tuple[int, bool, str, float]]:
+    """Har kalitni 1 soniyalik jim audio bilan sinaydi. Qaytaradi: (kalit raqami, ishladimi, izoh, sekund)."""
+    if _pool is None:
+        return []
+    sample = io.BytesIO()
+    with wave.open(sample, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(bytes(32000))
+    results = []
+    for i, key in enumerate(_pool.keys):
+        started = time.time()
+        try:
+            resp = _post_audio(key, "test.wav", io.BytesIO(sample.getvalue()))
+        except requests.RequestException as e:
+            results.append((i + 1, False, type(e).__name__, time.time() - started))
+            continue
+        note = ""
+        if resp.status_code != 200:
+            note = f"HTTP {resp.status_code}"
+            try:
+                note += f" {resp.json()['error']['message'][:100]}"
+            except (KeyError, TypeError, ValueError):
+                pass
+        results.append((i + 1, resp.status_code == 200, note, time.time() - started))
+    return results
 
 
 def _transcribe_sync(path: str) -> dict | None:
@@ -111,18 +155,12 @@ def _transcribe_sync(path: str) -> dict | None:
     for i in _pool.order("stt")[:3]:  # bitta audio uchun ko'pi bilan 3 kalit sinaladi
         try:
             with open(path, "rb") as f:
-                resp = requests.post(
-                    URL,
-                    headers={"Authorization": f"Bearer {_pool.keys[i]}"},
-                    files={"file": (_filename(path), f, "application/octet-stream")},
-                    data={"model": GROQ_MODEL, "response_format": "verbose_json",
-                          "timestamp_granularities[]": ["word", "segment"]},
-                    timeout=TIMEOUT,
-                )
+                resp = _post_audio(_pool.keys[i], _filename(path), f)
         except requests.RequestException as e:
             print(f"Groq so'rov xatosi: {type(e).__name__}")
             continue
         if resp.status_code == 200:
+            print(f"Groq: audio matnga aylantirildi ({GROQ_MODEL}, kalit #{i + 1})")
             return _parse(resp.json())
         if resp.status_code == 429:
             try:

@@ -25,7 +25,7 @@ import groq_stt
 import translator
 import ram
 import user_list
-from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID, RAM_LIMIT_MB
+from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID, RAM_LIMIT_MB, GROQ_MODEL
 from html_export import HTML_VERSION, build_html, clean_segments, stamp
 from pdf_export import build_pdf
 from telegram_storage import TelegramStorage
@@ -844,7 +844,13 @@ async def translation_test_cb(call: types.CallbackQuery):
             lines.append(f"➖ {name}: {note}")
         else:
             lines.append(f"{'✅' if ok else '❌'} {name} ({seconds:.1f}s): {note[:200]}")
-    await msg.edit_text("\n".join(lines), parse_mode=None)
+    lines += ["", f"🎙 Audio tahlili (Groq, {GROQ_MODEL})"]
+    keys = await asyncio.to_thread(groq_stt.probe)
+    if not keys:
+        lines.append("➖ Groq kaliti yo'q: audio mahalliy Whisper'da ishlanadi")
+    for number, ok, note, seconds in keys:
+        lines.append(f"{'✅' if ok else '❌'} kalit #{number} ({seconds:.1f}s) {note}".rstrip())
+    await msg.edit_text("\n".join(lines)[:4000], parse_mode=None)
 
 
 @dp.callback_query(F.data == "adm_stats")
