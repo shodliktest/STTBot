@@ -129,3 +129,43 @@ async def transcribe(path: str) -> dict | None:
     """Natija yoki None (kalitlar tugagan, xizmat yoki fayl xatosi): None bo'lsa mahalliy Whisper ishlaydi."""
     import asyncio
     return await asyncio.to_thread(_transcribe_sync, path)
+
+
+CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+
+def chat(system: str, user: str, model: str) -> str | None:
+    """Groq chat: javob matni, yoki None (kalit yo'q, limit, xato). Kalitlar navbat bilan ishlatiladi."""
+    if _pool is None:
+        return None
+    for i in _pool.order()[:3]:
+        try:
+            resp = requests.post(
+                CHAT_URL,
+                headers={"Authorization": f"Bearer {_pool.keys[i]}"},
+                json={"model": model, "temperature": 0,
+                      "messages": [{"role": "system", "content": system},
+                                   {"role": "user", "content": user}]},
+                timeout=TIMEOUT,
+            )
+        except requests.RequestException as e:
+            print(f"Groq chat xatosi: {type(e).__name__}")
+            continue
+        if resp.status_code == 200:
+            try:
+                return str(resp.json()["choices"][0]["message"]["content"])
+            except (KeyError, IndexError, TypeError, ValueError):
+                return None
+        if resp.status_code == 429:
+            try:
+                retry = float(resp.headers.get("retry-after", DEFAULT_BLOCK))
+            except ValueError:
+                retry = DEFAULT_BLOCK
+            _pool.block(i, retry)
+            continue
+        if resp.status_code in (401, 403):
+            _pool.block(i, BAD_KEY_BLOCK)
+            continue
+        print(f"Groq chat javob: {resp.status_code}")
+        return None
+    return None

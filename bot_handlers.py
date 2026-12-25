@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import ctypes
 import gc
 import glob
@@ -11,7 +10,6 @@ import re
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F, types
@@ -21,10 +19,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from deep_translator import GoogleTranslator
 
 import database
 import groq_stt
+import translator
 import ram
 import user_list
 from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID, RAM_LIMIT_MB
@@ -74,10 +72,8 @@ queue_order: list[JobKey] = []         # navbatda turganlar (birinchisi keyingi)
 queued_msgs: dict[JobKey, types.Message] = {}
 JOB_TIMEOUT = 15 * 60                  # bitta audio uchun maksimal vaqt (sekund)
 SENTENCE_END = re.compile(r"[.!?…؟。][\"'»”)\]]*$")
-SENTENCE_LIMIT = 500                   # tinish belgisiz matn shu uzunlikda kesiladi
+SENTENCE_LIMIT = 200                   # tinish belgisiz matn shu uzunlikda kesiladi
 SENTENCE_PAUSE = 2.0                   # sekund; bundan uzun jimlik gapni tugatadi
-TRANSLATE_RETRY_DELAY = 2              # rad etilgan qatorni qayta urinishdan oldin (sekund)
-TRANSLATE_TIMEOUT = 15                 # Google tarjimaga bitta so'rov
 RENDER_TIMEOUT = 10 * 60               # tarjima + fayl tayyorlash + yuborish
 user_data: dict[JobKey, dict[str, Any]] = {}
 
@@ -147,21 +143,6 @@ def get_file_hash(filepath: str) -> str:
     return h.hexdigest()
 
 
-def _limit_translator_requests() -> None:
-    """deep_translator so'rovlarida timeout yo'q: Google javob bermasa, so'rov abadiy osilib qoladi."""
-    try:
-        import requests
-        from deep_translator import google
-    except ImportError:
-        return
-    google.requests = SimpleNamespace(get=functools.partial(requests.get, timeout=TRANSLATE_TIMEOUT))
-
-
-_limit_translator_requests()
-
-
-def translate_text(text: str, target: str) -> str:
-    return GoogleTranslator(source="auto", target=target).translate(text)
 
 
 def merge_sentences(rows: list[dict]) -> list[dict]:
@@ -194,36 +175,17 @@ def merge_sentences(rows: list[dict]) -> list[dict]:
     return merged
 
 
-async def _translate_line(text: str, target: str) -> str:
-    """Bitta qator. Google vaqtincha rad etsa, biroz kutib yana bir marta uriniladi."""
-    for attempt in (1, 2):
-        try:
-            return await asyncio.to_thread(translate_text, text, target) or ""
-        except Exception as e:
-            print(f"Translate error ({attempt}): {type(e).__name__}: {str(e)[:200]}")
-            if attempt == 1:
-                await asyncio.sleep(TRANSLATE_RETRY_DELAY)
-    return ""
-
-
-async def build_segments(segments: list[dict], tr_lang: str) -> tuple[list[dict], int]:
-    """`tr` maydoniga tarjima qo'shadi. Qaytaradi: (qatorlar, tarjima qilinmaganlar soni).
-    Tarjimada har qator bitta to'liq gap bo'ladi. Arxivda faqat asl transkript saqlanadi."""
+async def build_segments(segments: list[dict], tr_lang: str, source: str | None = None) -> tuple[list[dict], int]:
+    """`tr` maydoniga tarjima qo'shadi. Qaytaradi: (qatorlar, tarjima topilmagan gaplar soni).
+    Har bir qator to'liq gap. Arxivda faqat asl transkript saqlanadi."""
     rows = clean_segments(segments)
     if tr_lang not in TARGETS:
         return rows, 0
     rows = merge_sentences(rows)
-    failed = in_a_row = 0
-    for row in rows:
-        translated = ""
-        if in_a_row < 5:  # xizmat butunlay ishlamasa, qolgan qatorlarni kutib o'tirmaymiz
-            translated = await _translate_line(row["text"], tr_lang)
-        if translated:
-            in_a_row = 0
-        else:
-            in_a_row += 1
-            failed += 1
-        row["tr"] = translated
+    texts = [" ".join(row["text"].split()) for row in rows]
+    translated, failed = await translator.translate_many(texts, tr_lang, source)
+    for row, text in zip(rows, translated):
+        row["tr"] = text
     return rows, failed
 
 
@@ -771,7 +733,7 @@ async def run_render(call: types.CallbackQuery):
 
 async def _deliver(chat_id: int, data: dict, fmt: str, status_msg: types.Message) -> None:
     lang, view, tr_lang = data["lang"], data["view"] or "split", data["tr_lang"] or "orig"
-    rows, failed = await build_segments(data["segments"], tr_lang)
+    rows, failed = await build_segments(data["segments"], tr_lang, data.get("language"))
     title = file_title(data.get("audio_name"))
     bot_me = await bot.get_me()
     now = get_uz_time()

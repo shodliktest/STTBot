@@ -9,5 +9,7 @@ WHISPER_MODEL = str(st.secrets.get("WHISPER_MODEL", "base"))
 # Groq API kalitlari (1 dan 10 gacha). Bo'sh bo'lsa, hamma ish mahalliy Whisper'da bajariladi.
 GROQ_KEYS = [str(v) for v in (st.secrets.get(f"GROQ_API_KEY{i}") for i in range(1, 11)) if v]
 GROQ_MODEL = str(st.secrets.get("GROQ_MODEL", "whisper-large-v3"))
+# Tarjima uchun Groq LLM modeli (matn modeli, transkripsiya emas)
+GROQ_TRANSLATE_MODEL = str(st.secrets.get("GROQ_TRANSLATE_MODEL", "llama-3.3-70b-versatile"))
 RAM_LIMIT_MB = int(st.secrets.get("RAM_LIMIT_MB", 0))  # 0 = avtomatik aniqlash
 UZ_TZ = pytz.timezone("Asia/Tashkent")
