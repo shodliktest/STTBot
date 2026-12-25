@@ -73,7 +73,7 @@ render_slots = asyncio.Semaphore(2)    # tarjima va PDF/HTML tayyorlash
 queue_order: list[JobKey] = []         # navbatda turganlar (birinchisi keyingi)
 queued_msgs: dict[JobKey, types.Message] = {}
 JOB_TIMEOUT = 15 * 60                  # bitta audio uchun maksimal vaqt (sekund)
-TRANSLATE_CHUNK = 4000                 # bitta so'rovga belgi (Google chegarasi 5000)
+TRANSLATE_RETRY_DELAY = 2              # rad etilgan qatorni qayta urinishdan oldin (sekund)
 TRANSLATE_TIMEOUT = 15                 # Google tarjimaga bitta so'rov
 RENDER_TIMEOUT = 10 * 60               # tarjima + fayl tayyorlash + yuborish
 user_data: dict[JobKey, dict[str, Any]] = {}
@@ -161,52 +161,36 @@ def translate_text(text: str, target: str) -> str:
     return GoogleTranslator(source="auto", target=target).translate(text)
 
 
-def _chunks(lines: list[str], limit: int = TRANSLATE_CHUNK):
-    """Qatorlarni bitta so'rovga sig'adigan bo'laklarga yig'adi."""
-    chunk, size = [], 0
-    for line in lines:
-        if chunk and size + len(line) + 1 > limit:
-            yield chunk
-            chunk, size = [], 0
-        chunk.append(line)
-        size += len(line) + 1
-    if chunk:
-        yield chunk
-
-
-async def _translate_chunk(lines: list[str], target: str) -> list[str]:
-    """Bo'lakni bitta so'rovda tarjima qiladi. Qatorlar soni mos kelmasa, ikkiga bo'lib qayta uradi."""
-    result = await asyncio.to_thread(translate_text, "\n".join(lines), target) or ""
-    parts = [p.strip() for p in result.split("\n") if p.strip()]
-    if len(parts) == len(lines):
-        return parts
-    if len(lines) == 1:
-        return [" ".join(parts)]
-    half = len(lines) // 2
-    return await _translate_chunk(lines[:half], target) + await _translate_chunk(lines[half:], target)
+async def _translate_line(text: str, target: str) -> str:
+    """Bitta qator. Google vaqtincha rad etsa, biroz kutib yana bir marta uriniladi."""
+    for attempt in (1, 2):
+        try:
+            return await asyncio.to_thread(translate_text, text, target) or ""
+        except Exception as e:
+            print(f"Translate error ({attempt}): {type(e).__name__}: {str(e)[:200]}")
+            if attempt == 1:
+                await asyncio.sleep(TRANSLATE_RETRY_DELAY)
+    return ""
 
 
 async def build_segments(segments: list[dict], tr_lang: str) -> tuple[list[dict], int]:
     """`tr` maydoniga tarjima qo'shadi. Qaytaradi: (qatorlar, tarjima qilinmaganlar soni).
-    Arxivda faqat asl transkript saqlanadi, tarjima har so'rovda hisoblanadi."""
+    Har qator alohida tarjima qilinadi. Arxivda faqat asl transkript saqlanadi."""
     rows = clean_segments(segments)
     if tr_lang not in TARGETS:
         return rows, 0
-    translated: list[str] = []
-    errors = 0
-    for chunk in _chunks([" ".join(row["text"].split()) or "-" for row in rows]):
-        parts = [""] * len(chunk)
-        if errors < 2:  # xizmat ishlamayotgan bo'lsa, qolgan bo'laklar uchun kutib o'tirmaymiz
-            try:
-                parts = await _translate_chunk(chunk, tr_lang)
-                errors = 0
-            except Exception as e:
-                errors += 1
-                print(f"Translate error: {type(e).__name__}: {str(e)[:200]}")
-        translated += parts
-    for row, text in zip(rows, translated):
-        row["tr"] = text
-    return rows, sum(not text for text in translated)
+    failed = in_a_row = 0
+    for row in rows:
+        translated = ""
+        if in_a_row < 5:  # xizmat butunlay ishlamasa, qolgan qatorlarni kutib o'tirmaymiz
+            translated = await _translate_line(row["text"], tr_lang)
+        if translated:
+            in_a_row = 0
+        else:
+            in_a_row += 1
+            failed += 1
+        row["tr"] = translated
+    return rows, failed
 
 
 def chat_html_parts(rows: list[dict], view: str) -> str:
