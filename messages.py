@@ -2,6 +2,7 @@
 
 LANGS = ("uz", "ru", "en")
 DEFAULT_LANG = "uz"
+MAX_MB = 20  # bot_handlers haqiqiy chegarani o'rnatadi
 LANG_BUTTONS = {"uz": "🇺🇿 O'zbekcha", "ru": "🇷🇺 Русский", "en": "🇬🇧 English"}
 TARGETS = ("uz", "ru", "en", "ar")  # tarjima tillari
 FLAGS = {"uz": "🇺🇿", "ru": "🇷🇺", "en": "🇬🇧", "ar": "🇸🇦"}
@@ -17,7 +18,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help": ("📚 <b>Botdan qanday foydalaniladi?</b>\n\n1. Audio, ovozli xabar yoki video yuboring.\n"
                  "2. Bot tilni aniqlab, matnga aylantiradi.\n3. Tarjima tilini tanlang (yoki faqat original).\n"
                  "4. Ko'rinish: vaqtlar bilan yoki yaxlit matn.\n5. Format: PDF, chat yoki HTML (audio + karaoke).\n\n"
-                 "⚠️ <i>Fayl hajmi 20MB dan oshmasligi kerak.</i>"),
+                 "⚠️ <i>Fayl hajmi {mb} MB dan oshmasligi kerak.</i>"),
         "menu_start": "🎧 Tahlil boshlash", "menu_site": "🌐 Saytga kirish", "menu_contact": "👨‍💻 Bog'lanish",
         "menu_help": "ℹ️ Yordam", "menu_lang": "⚙️ Til",
         "send_audio": "🎙 Ovozli xabar, audio yoki video yuboring.",
@@ -28,7 +29,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "choose_lang": "🌐 Interfeys tilini tanlang:", "lang_saved": "✅ Til saqlandi.",
         "db_error": "❌ Server bazasiga ulanishda vaqtinchalik xatolik. Keyinroq urinib ko'ring.",
         "maintenance": "🛠 Bot hozir texnik ishlarda. Keyinroq urinib ko'ring.",
-        "too_big": "❌ <b>Hajm 20MB dan oshmasligi kerak.</b>",
+        "too_big": "❌ <b>Hajm {mb} MB dan oshmasligi kerak.</b>",
         "queue_pos": "⏳ <b>Navbatda:</b> {pos}-o'rin", "queue_busy": "Hozir boshqa audio qayta ishlanmoqda.",
         "queue_near": "Navbat sizga yaqin.", "starting": "🚀 AI ishga tushmoqda...",
         "p_download": "Audio yuklanmoqda...", "p_check": "Arxiv tekshirilmoqda...",
@@ -62,7 +63,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help": ("📚 <b>Как пользоваться ботом?</b>\n\n1. Отправьте аудио, голосовое или видео.\n"
                  "2. Бот определит язык и переведёт речь в текст.\n3. Выберите язык перевода (или только оригинал).\n"
                  "4. Вид: с таймкодами или сплошным текстом.\n5. Формат: PDF, чат или HTML (аудио + караоке).\n\n"
-                 "⚠️ <i>Размер файла — не более 20 МБ.</i>"),
+                 "⚠️ <i>Размер файла — не более {mb} МБ.</i>"),
         "menu_start": "🎧 Начать анализ", "menu_site": "🌐 Открыть сайт", "menu_contact": "👨‍💻 Связаться",
         "menu_help": "ℹ️ Помощь", "menu_lang": "⚙️ Язык",
         "send_audio": "🎙 Отправьте голосовое, аудио или видео.",
@@ -73,7 +74,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "choose_lang": "🌐 Выберите язык интерфейса:", "lang_saved": "✅ Язык сохранён.",
         "db_error": "❌ Временная ошибка базы данных. Попробуйте позже.",
         "maintenance": "🛠 Бот на техническом обслуживании. Попробуйте позже.",
-        "too_big": "❌ <b>Размер не должен превышать 20 МБ.</b>",
+        "too_big": "❌ <b>Размер не должен превышать {mb} МБ.</b>",
         "queue_pos": "⏳ <b>В очереди:</b> место {pos}", "queue_busy": "Сейчас обрабатывается другое аудио.",
         "queue_near": "Ваша очередь близко.", "starting": "🚀 AI запускается...",
         "p_download": "Загрузка аудио...", "p_check": "Проверка архива...",
@@ -107,7 +108,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "help": ("📚 <b>How to use the bot</b>\n\n1. Send audio, a voice message or a video.\n"
                  "2. The bot detects the language and transcribes it.\n3. Pick a translation language (or original only).\n"
                  "4. Layout: with timestamps or as continuous text.\n5. Format: PDF, chat or HTML (audio + karaoke).\n\n"
-                 "⚠️ <i>Files must be 20 MB or smaller.</i>"),
+                 "⚠️ <i>Files must be {mb} MB or smaller.</i>"),
         "menu_start": "🎧 Start analysis", "menu_site": "🌐 Open website", "menu_contact": "👨‍💻 Contact",
         "menu_help": "ℹ️ Help", "menu_lang": "⚙️ Language",
         "send_audio": "🎙 Send a voice message, audio or video.",
@@ -118,7 +119,7 @@ _STRINGS: dict[str, dict[str, str]] = {
         "choose_lang": "🌐 Choose the interface language:", "lang_saved": "✅ Language saved.",
         "db_error": "❌ Temporary database error. Please try later.",
         "maintenance": "🛠 The bot is under maintenance. Please try later.",
-        "too_big": "❌ <b>The file must be 20 MB or smaller.</b>",
+        "too_big": "❌ <b>The file must be {mb} MB or smaller.</b>",
         "queue_pos": "⏳ <b>In queue:</b> position {pos}", "queue_busy": "Another audio is being processed.",
         "queue_near": "You are next soon.", "starting": "🚀 Starting the AI...",
         "p_download": "Downloading audio...", "p_check": "Checking the archive...",
@@ -148,6 +149,7 @@ _STRINGS: dict[str, dict[str, str]] = {
 def t(lang: str, key: str, **kwargs) -> str:
     table = _STRINGS.get(lang) or _STRINGS[DEFAULT_LANG]
     text = table.get(key) or _STRINGS[DEFAULT_LANG][key]
+    text = text.replace("{mb}", str(MAX_MB))
     return text.format(**kwargs) if kwargs else text
 
 

@@ -152,10 +152,15 @@ def _safe_filename(title: str) -> str:
     return (cleaned[:60] or "transkript")
 
 
+MAX_EMBED_AUDIO = 30 * 1024 * 1024
+
+
 def build_html(segments, title: str, *, source: str = "", created: str | None = None,
                audio: bytes | None = None, mime: str = "audio/mpeg", lang: str = "uz") -> str:
     labels = ui_labels(lang)
     rows = clean_segments(segments)
+    if audio and len(audio) > MAX_EMBED_AUDIO:  # bot 50 MB dan katta hujjat yubora olmaydi
+        audio = None
     has_tr = any(r["tr"] for r in rows)
     duration = stamp(max((r["start"] for r in rows), default=0))
     created = created or datetime.now().strftime("%Y-%m-%d %H:%M")

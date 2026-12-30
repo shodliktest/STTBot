@@ -20,12 +20,14 @@ from aiogram.types import BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 
+import bigfile
 import database
+import messages
 import groq_stt
 import translator
 import ram
 import user_list
-from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID, RAM_LIMIT_MB, GROQ_MODEL
+from config import BOT_TOKEN, ADMIN_ID, WHISPER_MODEL, ARCHIVE_CHANNEL_ID, RAM_LIMIT_MB, GROQ_MODEL, BIG_LIMIT_MB
 from html_export import HTML_VERSION, build_html, clean_segments, stamp
 from pdf_export import build_pdf
 from telegram_storage import TelegramStorage
@@ -94,6 +96,7 @@ def reset_runtime() -> None:
     queue_order.clear()
     queued_msgs.clear()
     user_data.clear()
+    bigfile.reset()
 
 
 def free_memory() -> None:
@@ -423,6 +426,11 @@ async def _refresh_queue() -> None:
 MEDIA_EXTENSIONS = (".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".flac", ".amr", ".wma",
                     ".mp4", ".mov", ".mkv", ".webm", ".avi", ".3gp", ".m4v")
 MAX_DOWNLOAD = 20 * 1024 * 1024  # Bot API: bot bundan katta faylni yuklab ololmaydi
+MAX_FILE = BIG_LIMIT_MB * 1024 * 1024 if bigfile.enabled() else MAX_DOWNLOAD
+messages.MAX_MB = MAX_FILE // (1024 * 1024)
+BIG_JOB_TIMEOUT = 45 * 60              # 20 MB dan katta fayl uchun
+CHUNK_BYTES = 10 * 1024 * 1024         # bundan katta MP3 Groq uchun bo'laklanadi (limit 25 MB)
+CHUNK_SECONDS = 600
 
 
 def _is_media_document(m: types.Message) -> bool:
@@ -442,12 +450,13 @@ async def handle_audio_file(m: types.Message):
     if database.get_config().get("maintenance") and m.from_user.id != ADMIN_ID:
         await m.answer(t(lang, "maintenance"))
         return
-    if media.file_size and media.file_size > MAX_DOWNLOAD:
+    if media.file_size and media.file_size > MAX_FILE:
         await m.answer(t(lang, "too_big"), parse_mode="HTML")
         return
 
     # Audio va ovozli xabar o'z holicha ishlatiladi, qolganidan ffmpeg bilan ovoz ajratiladi.
-    convert = not (m.audio or m.voice)
+    big = (media.file_size or 0) > MAX_DOWNLOAD  # MTProto bilan olinadi va yengil MP3 qilinadi
+    convert = big or not (m.audio or m.voice)
     default_name = "Voice_Message" if m.voice else "Video" if (m.video or m.video_note) else "Audio"
     mime = "audio/mpeg" if convert else getattr(media, "mime_type", None) or ("audio/mpeg" if m.audio else "audio/ogg")
     database.update_user(m.from_user, True)
@@ -456,7 +465,7 @@ async def handle_audio_file(m: types.Message):
         "fid": media.file_id, "mid": m.message_id, "lang": lang,
         "uname": f"@{m.from_user.username}" if m.from_user.username else m.from_user.full_name,
         "audio_name": getattr(media, "file_name", None) or default_name,
-        "is_voice": bool(m.voice), "ts": time.monotonic(),
+        "is_voice": bool(m.voice), "big": big, "chat_id": m.chat.id, "ts": time.monotonic(),
         "convert": convert, "mime": mime,
         "audio_fid": None if convert else media.file_id,  # HTML pleer uchun audio
         "segments": None, "language": None, "tr_lang": None, "view": None, "busy": False,
@@ -485,7 +494,7 @@ async def run_transcription(m: types.Message, key: JobKey, data: dict):
             queue_order.remove(key)
             queued_msgs.pop(key, None)
             await _refresh_queue()
-            await asyncio.wait_for(_prepare(key[0], data, wait_msg, a_path), timeout=JOB_TIMEOUT)
+            await asyncio.wait_for(_prepare(key[0], data, wait_msg, a_path), timeout=BIG_JOB_TIMEOUT if data["big"] else JOB_TIMEOUT)
     except asyncio.TimeoutError:
         print(f"Job timeout: {key}")
         failure = "timeout"
@@ -533,6 +542,15 @@ async def extract_audio(src: str, dst: str) -> None:
             await proc.wait()
 
 
+async def _fetch_source(chat_id: int, data: dict, path: str) -> None:
+    """User yuborgan faylni diskka yuklaydi."""
+    if data["big"]:
+        await bigfile.download(chat_id, data["mid"], path)
+    else:
+        f_info = await bot.get_file(data["fid"])
+        await bot.download_file(f_info.file_path, path)
+
+
 async def _load_audio(data: dict) -> bytes:
     """HTML pleer uchun audio baytlari."""
     if data["audio_fid"]:
@@ -540,8 +558,7 @@ async def _load_audio(data: dict) -> bytes:
     # Arxivga saqlanmagan bo'lsa, manbadan qayta ajratib olamiz.
     base = f"/tmp/stt_r{data['mid']}_{time.monotonic_ns()}"
     try:
-        f_info = await bot.get_file(data["fid"])
-        await bot.download_file(f_info.file_path, f"{base}.bin")
+        await _fetch_source(data["chat_id"], data, f"{base}.bin")
         await extract_audio(f"{base}.bin", f"{base}.mp3")
         return await asyncio.to_thread(Path(f"{base}.mp3").read_bytes)
     finally:
@@ -549,6 +566,42 @@ async def _load_audio(data: dict) -> bytes:
 
 
 async def _transcribe(a_path: str) -> dict:
+    """Uzun MP3 bo'laklab yuboriladi, natija vaqtlari surilib bitta qilib yig'iladi."""
+    if not a_path.endswith(".mp3") or Path(a_path).stat().st_size <= CHUNK_BYTES:
+        return await _transcribe_one(a_path)
+    prefix = f"{a_path[:-4]}_part"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-v", "error", "-nostdin", "-y", "-i", a_path, "-f", "segment",
+            "-segment_time", str(CHUNK_SECONDS), "-c", "copy", f"{prefix}%03d.mp3")
+        try:
+            if await proc.wait() != 0:
+                raise RuntimeError("ffmpeg audioni bo'laklay olmadi")
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        segments, language = [], None
+        parts = [p for p in sorted(Path(prefix).parent.glob(f"{Path(prefix).name}*.mp3"))
+                 if p.stat().st_size > 4096]  # oxirida bir necha baytlik bo'sh bo'lak qolishi mumkin
+        for i, part in enumerate(parts):
+            result = await _transcribe_one(str(part))
+            language = language or result.get("language")
+            shift = i * CHUNK_SECONDS
+            for seg in result.get("segments") or []:
+                seg["start"] += shift
+                seg["end"] += shift
+                for word in seg.get("words") or []:
+                    word["s"] += shift
+                    word["e"] += shift
+                segments.append(seg)
+            print(f"Bo'lak {i + 1}/{len(parts)} tayyor")
+        return {"language": language, "segments": segments}
+    finally:
+        delete_temp_files(*map(str, Path(prefix).parent.glob(f"{Path(prefix).name}*.mp3")))
+
+
+async def _transcribe_one(a_path: str) -> dict:
     """Avval Groq API (kalitlar navbati), limit yoki xato bo'lsa mahalliy Whisper."""
     remote = await groq_stt.transcribe(a_path)
     if remote is not None:
@@ -622,8 +675,7 @@ async def _prepare(chat_id: int, data: dict, wait_msg: types.Message, a_path: st
     """Audioni yuklab, arxivdan topadi yoki Whisper bilan matnga aylantiradi."""
     lang = data["lang"]
     await _progress(wait_msg, 10, t(lang, "p_download"))
-    f_info = await bot.get_file(data["fid"])
-    await bot.download_file(f_info.file_path, a_path)
+    await _fetch_source(chat_id, data, a_path)
     file_hash = await asyncio.to_thread(get_file_hash, a_path)
 
     await _progress(wait_msg, 20, t(lang, "p_check"))
